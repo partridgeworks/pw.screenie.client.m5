@@ -67,22 +67,27 @@ Uses PlatformIO. Build with `~/.platformio/penv/bin/pio run`, upload with `~/.pl
 
 ## Screen Time Tracking Model
 - Uses **consumed time model**: tracks time used, not time remaining
-- `_consumedTodaySeconds` - total time consumed in completed sessions today
-- `_sessionStartTime` - Unix timestamp when current session started
-- Remaining time = allowance - (consumedToday + currentSessionElapsed)
-- Consumed time is persisted to NVS every 60 seconds while timer runs
-- On day change, consumed time is reset to 0
+- Remaining time = allowance - (completed sessions today + current session)
+- Today's state is one `DayRecord` (see `lib/screenie_core/src/day_state.h`), saved to NVS whenever it changes, including when a session starts
+- A day is identified by its local date key (`YYYYMMDD`), never by a weekday number
+- Only `DayManager::reconcile()` starts a new day
+- Finished sessions go to the `Outbox` and are uploaded in the background
+
+## Clock
+- Only `ClockService` touches `M5.Rtc`. The clock chip and stored timestamps are UTC
+- The clock is untrusted after power loss until a network sync succeeds. Do not act on dates while `ClockService::isTrusted()` is false
+
+## Network
+- All network I/O runs on the `NetWorker` task. Never call WiFi or HTTP from the main loop or from a screen
+- Ask `SyncService` for work and react to the event that comes back
+- A network failure is a state shown in the status line and retried. Do not open a blocking dialog for it
 
 ## Deep Sleep
-- Uses ESP32 deep sleep with RTC memory to preserve timer state
-- `tryGoToSleep()` validates conditions before sleeping
-- Refuses sleep if timer is active AND < 10 minutes remaining (shows error dialog)
+- `PowerPolicy` decides when to sleep. Dialogs and menus do not keep the device awake
+- Refuses sleep if the timer is running AND < 10 minutes remain
 - Wake sources: Button A (EXT0) and timer (wakes 10 minutes before expiry)
-- State stored in `RTC_DATA_ATTR` variables: consumed time, session start time, timer state
-- `checkAndRestoreFromSleep()` in setup() restores state on wake
-- Running sessions continue across sleep (session start time preserved)
-- Auto-sleep triggers after `AUTO_SLEEP_DURATION_SECS` (180s) of inactivity
-- Power button long-hold calls `M5.Power.powerOff()` (battery only)
+- No state is kept in `RTC_DATA_ATTR` variables. Everything is restored from NVS
+- Power off goes through `App::powerOff()` so the running session is saved first
 - Must hold GPIO 4 during sleep to keep power mosfet on
 
 ---
@@ -95,13 +100,15 @@ Uses PlatformIO. Build with `~/.platformio/penv/bin/pio run`, upload with `~/.pl
 
 | Module | Purpose |
 |--------|---------|
-| `ScreenManager` | Screen lifecycle, transitions, button routing |
-| `AppState` | Singleton with session, timer data, network status |
-| `PersistenceManager` | ESP32 NVS storage for session/settings |
-| `ApiClient` | REST API client (mock implementations) |
-| `PollingManager` | Non-blocking login/more-time polling |
-| `NetworkManager` | WiFi with auto-connect and keep-alive |
-| `SessionManager` | Session and timer management |
+| `App` | Application controller: owns the services, runs the main loop, makes decisions |
+| `ClockService` | Time, date and whether the clock is trusted |
+| `DayManager` / `ScreenTimer` | Today's allowance, consumed time and running session |
+| `SyncService` | What network work is wanted, retries, results |
+| `NetWorker` / `WifiLink` / `ApiClient` | Background network task |
+| `PowerPolicy` | Sleep decision |
+| `ScreenManager` | Screen lifecycle, transitions, button routing, dialogs |
+| `AppState` | Pairing session and WiFi status |
+| `PersistenceManager` | ESP32 NVS storage |
 
 ## Screens
 
@@ -115,63 +122,13 @@ Uses PlatformIO. Build with `~/.platformio/penv/bin/pio run`, upload with `~/.pl
 ## File Organization
 
 ```
-include/
-├── config.h      # Constants, colors, layout values, timing
-├── screen.h      # Screen base class
-├── screen_manager.h
-├── app_state.h
-├── persistence.h
-├── api_client.h
-├── polling_manager.h
-├── network.h
-├── dialog.h
-├── menu.h
-├── timer.h
-├── ui.h
-├── sound.h
-└── screens/
-    ├── login_screen.h
-    ├── main_screen.h
-    ├── select_child_screen.h
-    └── sync_screen.h
-
-src/
-├── main.cpp      # Entry point, setup, loop
-├── [matching .cpp for each .h above]
-└── screens/
-    └── [screen implementations]
+lib/screenie_core/src/   # Hardware-independent logic, unit tested on the host
+include/, src/           # Device services, App, UI helpers
+include/screens/, src/screens/
+test/test_core/          # Host unit tests (pio test -e native)
 ```
 
 ## Main Loop Pattern
 
-```cpp
-void loop() {
-    M5.update();                    // Button state
-    pollingManager.update();        // Background polling
-    networkManager.update();        // WiFi keep-alive
-    screenManager.update();         // Current screen logic
-    screenManager.draw();           // Render
-}
-```
-
-## Button Routing
-
-```
-Button Press → ScreenManager
-  → Dialog visible? → Route to Dialog
-  → Menu open? → Route to Menu  
-  → Route to current Screen
-```
-
-## Button Mapping (Current)
-
-| Button | Menu Open | Menu Closed | Function |
-|--------|-----------|-------------|----------|
-| A click | Activate selected item | Start/stop timer | `handleButtonA()` |
-| B click | Cycle menu items | Open menu | `handleButtonB()` |
-| C (PWR) click | Close menu (back) | No action | `handlePowerButton()` |
-| C (PWR) hold | Power off | Power off | `handlePowerButton()` |
-
-
-## API Calling
-Endpoints MUST not have a trailing slash. Use templates defined in `api_client.h` for URL paths.
+`setup()` calls `App::instance().begin()` and `loop()` calls `App::instance().tick()`.
+See docs/ARCHITECTURE_README.md.

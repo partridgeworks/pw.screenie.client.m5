@@ -25,8 +25,6 @@ AppState& AppState::getInstance() {
 
 AppState::AppState()
     : _session()
-    , _screenTime()
-    , _schedule()
     , _networkStatus(NetworkStatus::DISCONNECTED)
 {
     // Initialize with default user name
@@ -72,17 +70,7 @@ const char* AppState::getDisplayName() const {
     return DEFAULT_USER_NAME;
 }
 
-// ============================================================================
-// Screen Time
-// ============================================================================
 
-ScreenTimeData& AppState::getScreenTime() {
-    return _screenTime;
-}
-
-const ScreenTimeData& AppState::getScreenTime() const {
-    return _screenTime;
-}
 
 // ============================================================================
 // Network Status
@@ -96,33 +84,8 @@ void AppState::setNetworkStatus(NetworkStatus status) {
     _networkStatus = status;
 }
 
-// ============================================================================
-// Day Change Detection
-// ============================================================================
 
-bool AppState::hasWeekdayChanged() const {
-    // If never set, consider it changed (need initial sync)
-    if (_screenTime.lastActiveWeekday == 0xFF) {
-        return true;
-    }
-    
-    uint8_t currentDay = getCurrentWeekday();
-    return currentDay != _screenTime.lastActiveWeekday;
-}
 
-void AppState::updateLastActiveWeekday() {
-    _screenTime.lastActiveWeekday = getCurrentWeekday();
-    Serial.printf("[AppState] Updated last active weekday to %d\n", 
-                  _screenTime.lastActiveWeekday);
-}
-
-uint8_t AppState::getCurrentWeekday() const {
-    time_t now;
-    struct tm timeinfo;
-    time(&now);
-    localtime_r(&now, &timeinfo);
-    return static_cast<uint8_t>(timeinfo.tm_wday);  // 0 = Sunday
-}
 
 // ============================================================================
 // Screen Flow
@@ -156,28 +119,6 @@ bool AppState::loadFromPersistence() {
     // Load session data
     bool hadSession = persistence.loadSession(_session);
     
-    // Load weekday for day-change detection
-    uint8_t storedWeekday = persistence.loadLastActiveWeekday();
-    if (storedWeekday <= 6) {
-        _screenTime.lastActiveWeekday = storedWeekday;
-    }
-    
-    // Load cached daily allowance (for offline display)
-    uint32_t cachedAllowance = persistence.loadDailyAllowance();
-    if (cachedAllowance > 0) {
-        _screenTime.dailyAllowanceSeconds = cachedAllowance;
-        // Only update remaining if not currently running (avoid overwriting RTC state)
-        if (!_screenTime.isActive) {
-            _screenTime.remainingSeconds = cachedAllowance;
-        }
-    }
-    
-    // Load unlimited allowance flag
-    _screenTime.hasUnlimitedAllowance = persistence.loadUnlimitedAllowance();
-    
-    // Load last sync timestamp
-    _screenTime.lastSyncTimestamp = persistence.getLastSyncTime();
-    
     if (hadSession) {
         Serial.printf("[AppState] Session restored (user: %s, child: %s)\n",
                       _session.username,
@@ -203,44 +144,7 @@ bool AppState::saveSessionToPersistence() {
     return success;
 }
 
-bool AppState::saveWeekdayToPersistence() {
-    PersistenceManager& persistence = PersistenceManager::getInstance();
-    
-    bool success = persistence.saveLastActiveWeekday(_screenTime.lastActiveWeekday);
-    
-    if (success) {
-        Serial.printf("[AppState] Weekday %d saved to persistence\n", 
-                      _screenTime.lastActiveWeekday);
-    } else {
-        Serial.println("[AppState] ERROR: Failed to save weekday");
-    }
-    
-    return success;
-}
 
-bool AppState::saveAllowanceToPersistence() {
-    PersistenceManager& persistence = PersistenceManager::getInstance();
-    
-    bool success = true;
-    success &= persistence.saveDailyAllowance(_screenTime.dailyAllowanceSeconds);
-    success &= persistence.saveUnlimitedAllowance(_screenTime.hasUnlimitedAllowance);
-    
-    // Also update sync timestamp
-    time_t now;
-    time(&now);
-    _screenTime.lastSyncTimestamp = (int64_t)now;
-    success &= persistence.saveLastSyncTime(_screenTime.lastSyncTimestamp);
-    
-    if (success) {
-        Serial.printf("[AppState] Allowance %lu seconds (unlimited=%d) saved to persistence\n",
-                      (unsigned long)_screenTime.dailyAllowanceSeconds,
-                      _screenTime.hasUnlimitedAllowance);
-    } else {
-        Serial.println("[AppState] ERROR: Failed to save allowance");
-    }
-    
-    return success;
-}
 
 bool AppState::clearPersistence() {
     PersistenceManager& persistence = PersistenceManager::getInstance();
@@ -255,11 +159,6 @@ bool AppState::clearPersistence() {
     strncpy(_session.username, DEFAULT_USER_NAME, MAX_NAME_LENGTH - 1);
     _session.username[MAX_NAME_LENGTH - 1] = '\0';
     _session.selectedChildInitial = DEFAULT_USER_INITIAL;
-    
-    // Reset screen time to defaults (keep allowance but reset running state)
-    _screenTime.isActive = false;
-    _screenTime.usedTodaySeconds = 0;
-    _screenTime.remainingSeconds = _screenTime.dailyAllowanceSeconds;
     
     if (success) {
         Serial.println("[AppState] Persistence cleared and state reset");

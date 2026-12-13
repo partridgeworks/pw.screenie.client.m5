@@ -10,6 +10,8 @@
 
 #include "persistence.h"
 #include "app_state.h"
+#include "day_state.h"
+#include "outbox.h"
 #include "config.h"
 #include <Arduino.h>
 
@@ -306,6 +308,10 @@ bool PersistenceManager::clearSession() {
     _prefs.remove(KEY_CHILD_ID);
     _prefs.remove(KEY_CHILD_NAME);
     _prefs.remove(KEY_CHILD_INITIAL);
+    _prefs.remove(KEY_CHILD_AVATAR);
+    _prefs.remove(KEY_FAMILY_ID);
+    _prefs.remove(KEY_DAY_RECORD);
+    _prefs.remove(KEY_OUTBOX);
     
     closeNamespace();
     
@@ -326,191 +332,6 @@ bool PersistenceManager::hasStoredSession() {
     closeNamespace();
     
     return hasSession;
-}
-
-// ============================================================================
-// Weekday Persistence (R8.2)
-// ============================================================================
-
-bool PersistenceManager::saveLastActiveWeekday(uint8_t weekday) {
-    if (!_initialized) {
-        Serial.println("[Persistence] ERROR: Not initialized");
-        return false;
-    }
-    
-    if (weekday > 6) {
-        Serial.printf("[Persistence] ERROR: Invalid weekday %d\n", weekday);
-        return false;
-    }
-    
-    if (!openNamespace(false)) {
-        return false;
-    }
-    
-    size_t written = _prefs.putUChar(KEY_LAST_WEEKDAY, weekday);
-    closeNamespace();
-    
-    if (written > 0) {
-        Serial.printf("[Persistence] Saved last active weekday: %d\n", weekday);
-        return true;
-    }
-    
-    Serial.println("[Persistence] ERROR: Failed to save weekday");
-    return false;
-}
-
-uint8_t PersistenceManager::loadLastActiveWeekday() {
-    if (!_initialized) {
-        return 0xFF;
-    }
-    
-    if (!openNamespace(true)) {
-        return 0xFF;
-    }
-    
-    uint8_t weekday = _prefs.getUChar(KEY_LAST_WEEKDAY, 0xFF);
-    closeNamespace();
-    
-    if (weekday <= 6) {
-        Serial.printf("[Persistence] Loaded last active weekday: %d\n", weekday);
-    } else {
-        Serial.println("[Persistence] No stored weekday (first run or cleared)");
-    }
-    
-    return weekday;
-}
-
-// ============================================================================
-// Screen Time Cache (R8.3)
-// ============================================================================
-
-bool PersistenceManager::saveDailyAllowance(uint32_t dailyAllowanceSeconds) {
-    if (!_initialized) {
-        return false;
-    }
-    
-    if (!openNamespace(false)) {
-        return false;
-    }
-    
-    size_t written = _prefs.putULong(KEY_DAILY_ALLOWANCE, dailyAllowanceSeconds);
-    closeNamespace();
-    
-    if (written > 0) {
-        Serial.printf("[Persistence] Saved daily allowance: %lu seconds\n", 
-                      (unsigned long)dailyAllowanceSeconds);
-        return true;
-    }
-    
-    return false;
-}
-
-uint32_t PersistenceManager::loadDailyAllowance() {
-    if (!_initialized) {
-        return 0;
-    }
-    
-    if (!openNamespace(true)) {
-        return 0;
-    }
-    
-    uint32_t allowance = _prefs.getULong(KEY_DAILY_ALLOWANCE, 0);
-    closeNamespace();
-    
-    if (allowance > 0) {
-        Serial.printf("[Persistence] Loaded daily allowance: %lu seconds\n", 
-                      (unsigned long)allowance);
-    }
-    
-    return allowance;
-}
-
-bool PersistenceManager::saveUnlimitedAllowance(bool hasUnlimitedAllowance) {
-    if (!_initialized) {
-        return false;
-    }
-    
-    if (!openNamespace(false)) {
-        return false;
-    }
-    
-    size_t written = _prefs.putBool(KEY_UNLIMITED_ALLOW, hasUnlimitedAllowance);
-    closeNamespace();
-    
-    if (written > 0 || !hasUnlimitedAllowance) {  // putBool returns 0 for false but still succeeds
-        Serial.printf("[Persistence] Saved unlimited allowance flag: %d\n", hasUnlimitedAllowance);
-        return true;
-    }
-    
-    return false;
-}
-
-bool PersistenceManager::loadUnlimitedAllowance() {
-    if (!_initialized) {
-        return false;
-    }
-    
-    if (!openNamespace(true)) {
-        return false;
-    }
-    
-    bool hasUnlimited = _prefs.getBool(KEY_UNLIMITED_ALLOW, false);
-    closeNamespace();
-    
-    if (hasUnlimited) {
-        Serial.println("[Persistence] Loaded unlimited allowance flag: true");
-    }
-    
-    return hasUnlimited;
-}
-
-bool PersistenceManager::saveLastSyncTime(int64_t timestamp) {
-    if (!_initialized) {
-        return false;
-    }
-    
-    if (!openNamespace(false)) {
-        return false;
-    }
-    
-    // Store as two 32-bit values since NVS doesn't have native 64-bit support
-    uint32_t low = (uint32_t)(timestamp & 0xFFFFFFFF);
-    uint32_t high = (uint32_t)((timestamp >> 32) & 0xFFFFFFFF);
-    
-    bool success = true;
-    success &= (_prefs.putULong("lastSyncLo", low) > 0);
-    success &= (_prefs.putULong("lastSyncHi", high) > 0);
-    
-    closeNamespace();
-    
-    if (success) {
-        Serial.printf("[Persistence] Saved last sync time: %lld\n", (long long)timestamp);
-    }
-    
-    return success;
-}
-
-int64_t PersistenceManager::getLastSyncTime() {
-    if (!_initialized) {
-        return 0;
-    }
-    
-    if (!openNamespace(true)) {
-        return 0;
-    }
-    
-    uint32_t low = _prefs.getULong("lastSyncLo", 0);
-    uint32_t high = _prefs.getULong("lastSyncHi", 0);
-    
-    closeNamespace();
-    
-    int64_t timestamp = ((int64_t)high << 32) | low;
-    
-    if (timestamp > 0) {
-        Serial.printf("[Persistence] Loaded last sync time: %lld\n", (long long)timestamp);
-    }
-    
-    return timestamp;
 }
 
 // ============================================================================
@@ -567,83 +388,48 @@ int64_t PersistenceManager::getLastNtpSyncTime() {
 }
 
 // ============================================================================
-// Consumed Time Persistence
+// Day Record and Session Outbox
 // ============================================================================
 
-bool PersistenceManager::saveConsumedToday(uint32_t consumedSeconds, uint8_t weekday) {
-    if (!_initialized) {
-        Serial.println("[Persistence] ERROR: Not initialized");
+bool PersistenceManager::saveBlob(const char* key, const void* data, size_t size) {
+    if (!_initialized || !openNamespace(false)) {
         return false;
     }
-    
-    if (weekday > 6) {
-        Serial.printf("[Persistence] ERROR: Invalid weekday %d\n", weekday);
-        return false;
-    }
-    
-    if (!openNamespace(false)) {
-        return false;
-    }
-    
-    bool success = true;
-    success &= (_prefs.putULong(KEY_CONSUMED_TODAY, consumedSeconds) > 0);
-    success &= (_prefs.putUChar(KEY_CONSUMED_WEEKDAY, weekday) > 0);
-    
+    size_t written = _prefs.putBytes(key, data, size);
     closeNamespace();
-    
-    if (success) {
-        Serial.printf("[Persistence] Saved consumed time: %lu sec (weekday %d)\n", 
-                      (unsigned long)consumedSeconds, weekday);
-    } else {
-        Serial.println("[Persistence] ERROR: Failed to save consumed time");
-    }
-    
-    return success;
-}
-
-uint32_t PersistenceManager::loadConsumedToday(uint8_t currentWeekday) {
-    if (!_initialized) {
-        return 0;
-    }
-    
-    if (!openNamespace(true)) {
-        return 0;
-    }
-    
-    uint8_t savedWeekday = _prefs.getUChar(KEY_CONSUMED_WEEKDAY, 0xFF);
-    uint32_t consumedSeconds = _prefs.getULong(KEY_CONSUMED_TODAY, 0);
-    
-    closeNamespace();
-    
-    // Check if it's the same day
-    if (savedWeekday != currentWeekday) {
-        Serial.printf("[Persistence] Consumed time is from different day (saved=%d, current=%d), returning 0\n",
-                      savedWeekday, currentWeekday);
-        return 0;
-    }
-    
-    Serial.printf("[Persistence] Loaded consumed time: %lu sec (weekday %d)\n", 
-                  (unsigned long)consumedSeconds, currentWeekday);
-    
-    return consumedSeconds;
-}
-
-bool PersistenceManager::clearConsumedToday() {
-    if (!_initialized) {
+    if (written != size) {
+        Serial.printf("[Persistence] ERROR: could not save '%s'\n", key);
         return false;
     }
-    
-    if (!openNamespace(false)) {
-        return false;
-    }
-    
-    _prefs.remove(KEY_CONSUMED_TODAY);
-    _prefs.remove(KEY_CONSUMED_WEEKDAY);
-    
-    closeNamespace();
-    
-    Serial.println("[Persistence] Cleared consumed time");
     return true;
+}
+
+bool PersistenceManager::loadBlob(const char* key, void* data, size_t size) {
+    if (!_initialized || !openNamespace(true)) {
+        return false;
+    }
+    bool ok = false;
+    if (_prefs.isKey(key) && _prefs.getBytesLength(key) == size) {
+        ok = (_prefs.getBytes(key, data, size) == size);
+    }
+    closeNamespace();
+    return ok;
+}
+
+bool PersistenceManager::saveDayRecord(const DayRecord& record) {
+    return saveBlob(KEY_DAY_RECORD, &record, sizeof(DayRecord));
+}
+
+bool PersistenceManager::loadDayRecord(DayRecord& record) {
+    return loadBlob(KEY_DAY_RECORD, &record, sizeof(DayRecord));
+}
+
+bool PersistenceManager::saveOutbox(const Outbox& outbox) {
+    return saveBlob(KEY_OUTBOX, &outbox, sizeof(Outbox));
+}
+
+bool PersistenceManager::loadOutbox(Outbox& outbox) {
+    return loadBlob(KEY_OUTBOX, &outbox, sizeof(Outbox)) && outbox.isValid();
 }
 
 // ============================================================================
@@ -751,8 +537,8 @@ void PersistenceManager::debugPrint() {
     Serial.printf("  Child ID: %s\n", _prefs.getString(KEY_CHILD_ID, "(not set)").c_str());
     Serial.printf("  Child Name: %s\n", _prefs.getString(KEY_CHILD_NAME, "(not set)").c_str());
     Serial.printf("  Child Initial: %c\n", _prefs.getChar(KEY_CHILD_INITIAL, '?'));
-    Serial.printf("  Last Weekday: %d\n", _prefs.getUChar(KEY_LAST_WEEKDAY, 0xFF));
-    Serial.printf("  Daily Allowance: %lu\n", _prefs.getULong(KEY_DAILY_ALLOWANCE, 0));
+    Serial.printf("  Day Record: %s\n", _prefs.isKey(KEY_DAY_RECORD) ? "(set)" : "(not set)");
+    Serial.printf("  Outbox: %s\n", _prefs.isKey(KEY_OUTBOX) ? "(set)" : "(not set)");
     Serial.printf("  Free Entries: %d\n", _prefs.freeEntries());
     Serial.println("==============================");
     

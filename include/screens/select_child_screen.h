@@ -14,13 +14,12 @@
 
 #include "../screen.h"
 #include "../app_state.h"
-#include "../api_client.h"  // For FamilyMember struct
+#include "../net_types.h"  // For NetFamilyMember
 #include <M5GFX.h>
 
 // Forward declarations
 class ScreenManager;
 
-// Note: FamilyMember struct is defined in api_client.h
 
 /**
  * SelectChildScreen - Family member selection screen
@@ -51,11 +50,6 @@ public:
      */
     void setScreenManager(ScreenManager* manager);
     
-    /**
-     * Set the API client for fetching family members
-     * @param api Pointer to ApiClient
-     */
-    void setApiClient(ApiClient* api);
     
     // ========================================================================
     // Screen Lifecycle
@@ -75,6 +69,7 @@ public:
     void onButtonB() override;
     void onButtonPower() override;
     void onButtonPowerHold() override;
+    void onAppEvent(AppEvent event, const NetResult* result) override;
     
     // ========================================================================
     // Screen Metadata
@@ -84,29 +79,15 @@ public:
     bool showsHeader() const override { return false; }  // Custom full-screen layout
     bool needsFrequentUpdates() const override { return false; }
     
-    // ========================================================================
-    // Mock Data (for testing without API)
-    // ========================================================================
-    
-    /**
-     * Load mock family members for testing
-     */
-    void loadMockMembers();
-    
-    /**
-     * Load family members from API
-     * @return true if successful
-     */
-    bool loadMembersFromApi();
-
 private:
     M5GFX& _display;
     ScreenManager* _screenManager;
-    ApiClient* _apiClient;
     
     // Family members list
-    static constexpr int MAX_MEMBERS = 8;
-    FamilyMember _members[MAX_MEMBERS];
+    static constexpr int MAX_MEMBERS = NET_MAX_MEMBERS;
+    NetFamilyMember _members[MAX_MEMBERS];
+    char _familyId[32];
+    bool _loadFailed;
     int _memberCount;
     int _currentIndex;
     
@@ -137,6 +118,7 @@ private:
     void selectNext();
     void selectPrevious();
     void confirmSelection();
+    void requestMembers();
 };
 
 #endif // SELECT_CHILD_SCREEN_H

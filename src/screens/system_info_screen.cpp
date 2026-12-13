@@ -8,6 +8,7 @@
 #include <M5Unified.h>
 #include "screens/system_info_screen.h"
 #include "screen_manager.h"
+#include "app.h"
 #include "config.h"
 #include <Arduino.h>
 
@@ -93,7 +94,7 @@ void SystemInfoScreen::onButtonPower() {
 
 void SystemInfoScreen::onButtonPowerHold() {
     Serial.println("[SystemInfoScreen] Power hold - power off");
-    M5.Power.powerOff();
+    App::instance().powerOff();
 }
 
 // ============================================================================

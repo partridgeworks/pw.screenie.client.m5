@@ -8,9 +8,10 @@
  */
 
 #include "ui.h"
-#include "timer.h"
+#include "screen_timer.h"
 #include "menu.h"
 #include "app_state.h"
+#include "app.h"
 #include <M5Unified.h>
 #include <LittleFS.h>
 #include <time.h>
@@ -29,7 +30,7 @@ static constexpr int AVATAR_Y = HEADER_Y + HEADER_HEIGHT + (AVAILABLE_HEIGHT / 2
 // ============================================================================
 
 UI::UI(M5GFX &display)
-    : _display(display), _canvas(&display), _needsFullRedraw(true), _lastUpdateMs(0), _infoDialogVisible(false), _currentNetworkStatus(NetworkStatus::DISCONNECTED), _lastDrawnSeconds(UINT32_MAX), _lastDrawnProgress(-1.0f), _lastDrawnRunning(false)
+    : _display(display), _canvas(&display), _needsFullRedraw(true), _lastUpdateMs(0), _currentNetworkStatus(NetworkStatus::DISCONNECTED), _lastDrawnSeconds(UINT32_MAX), _lastDrawnProgress(-1.0f), _lastDrawnRunning(false)
 {
 }
 
@@ -275,8 +276,13 @@ void UI::drawDateOnMainScreen()
     getMonthStr(timeinfo.tm_mon, monthStr);
 
     char dateBuffer[24];
-    snprintf(dateBuffer, sizeof(dateBuffer), "%s %d %s",
-             fullDays[timeinfo.tm_wday], timeinfo.tm_mday, monthStr);
+    if (App::instance().clock().isTrusted()) {
+        snprintf(dateBuffer, sizeof(dateBuffer), "%s %d %s",
+                 fullDays[timeinfo.tm_wday], timeinfo.tm_mday, monthStr);
+    } else {
+        // Never show a date the device cannot vouch for.
+        snprintf(dateBuffer, sizeof(dateBuffer), "Date not set");
+    }
 
     _display.setTextColor(COLOR_TEXT_SECONDARY);
     _display.setTextSize(1);
@@ -401,9 +407,7 @@ void UI::drawChildName(const char *userName, int x, int y)
 
 void UI::drawTimerDisplay(uint32_t remainingSeconds, TimerState state)
 {
-    // Check if unlimited allowance from AppState
-    AppState &appState = AppState::getInstance();
-    bool hasUnlimitedAllowance = appState.getScreenTime().hasUnlimitedAllowance;
+    bool hasUnlimitedAllowance = App::instance().day().unlimited();
 
     // Choose color based on state
     uint16_t timerColor = COLOR_TEXT_PRIMARY;
@@ -471,9 +475,7 @@ void UI::drawProgressBar(const ScreenTimer &timer)
     float progress = timer.getProgress();
     uint32_t totalAllowanceSeconds = timer.getTotalAllowance();
 
-    // Check if unlimited allowance from AppState
-    AppState &appState = AppState::getInstance();
-    bool hasUnlimitedAllowance = appState.getScreenTime().hasUnlimitedAllowance;
+    bool hasUnlimitedAllowance = App::instance().day().unlimited();
 
     // Clamp progress to 0.0 - 1.0
     if (progress < 0.0f)
@@ -1219,8 +1221,7 @@ void UI::updateNetworkStatus(NetworkStatus status)
 {
     _currentNetworkStatus = status;
 
-    // Only update the header area if not showing a dialog
-    if (!_infoDialogVisible)
+    // Callers only update the header when the main screen is showing.
     {
         _display.startWrite();
 
@@ -1237,8 +1238,6 @@ void UI::updateNetworkStatus(NetworkStatus status)
 
 void UI::updateBatteryIndicator()
 {
-    // Only update if not showing a dialog
-    if (!_infoDialogVisible)
     {
         _display.startWrite();
 
@@ -1274,142 +1273,4 @@ void UI::drawStandardHeader(const char *title, NetworkStatus networkStatus)
     _currentNetworkStatus = networkStatus;
     drawHeader(title);
     drawNetworkStatusInHeader();
-}
-
-// ============================================================================
-// Info Dialog
-// ============================================================================
-
-void UI::showInfoDialog(const char *title,
-                        const char *message,
-                        const char *buttonLabel)
-{
-    _infoDialogVisible = true;
-
-    _display.waitDisplay();
-    _display.startWrite();
-
-    // Fill entire screen with background
-    _display.fillScreen(COLOR_BACKGROUND);
-
-    // Draw dialog border/frame
-    int dialogMargin = UI_PADDING * 2;
-    int dialogX = dialogMargin;
-    int dialogY = dialogMargin;
-    int dialogWidth = SCREEN_WIDTH - (dialogMargin * 2);
-    int dialogHeight = SCREEN_HEIGHT - (dialogMargin * 2);
-
-    // Draw dialog background with subtle border
-    _display.fillRoundRect(dialogX - 2, dialogY - 2,
-                           dialogWidth + 4, dialogHeight + 4,
-                           6, COLOR_BORDER);
-    _display.fillRoundRect(dialogX, dialogY,
-                           dialogWidth, dialogHeight,
-                           5, COLOR_HEADER_BG);
-
-    // Draw title bar
-    int titleBarHeight = 28;
-    _display.fillRoundRect(dialogX, dialogY,
-                           dialogWidth, titleBarHeight,
-                           5, COLOR_ACCENT_DANGER);
-    // Square off bottom corners of title bar
-    _display.fillRect(dialogX, dialogY + titleBarHeight - 5,
-                      dialogWidth, 5, COLOR_ACCENT_DANGER);
-
-    // Draw title text
-    _display.setTextColor(COLOR_TEXT_PRIMARY);
-    _display.setFont(&fonts::Font2);
-    _display.setTextSize(1);
-
-    int titleWidth = _display.textWidth(title);
-    int titleX = dialogX + (dialogWidth - titleWidth) / 2;
-    int titleY = dialogY + (titleBarHeight - 12) / 2;
-    _display.setCursor(titleX, titleY);
-    _display.print(title);
-
-    // Draw message text (word-wrapped, centered)
-    _display.setTextColor(COLOR_TEXT_SECONDARY);
-    _display.setFont(&fonts::Font0);
-    _display.setTextSize(1);
-
-    int messageY = dialogY + titleBarHeight + 12;
-    int messageAreaWidth = dialogWidth - 16;
-    int messageX = dialogX + 8;
-
-    // Simple word wrap - split message by newlines and spaces
-    char msgBuffer[256];
-    strncpy(msgBuffer, message, sizeof(msgBuffer) - 1);
-    msgBuffer[sizeof(msgBuffer) - 1] = '\0';
-
-    char *line = msgBuffer;
-    int lineY = messageY;
-    int lineHeight = 12;
-
-    // Draw each character, wrapping at word boundaries
-    _display.setCursor(messageX, lineY);
-    int currentX = messageX;
-    for (size_t i = 0; i < strlen(message); i++)
-    {
-        char c = message[i];
-        if (c == '\n')
-        {
-            lineY += lineHeight;
-            currentX = messageX;
-            _display.setCursor(currentX, lineY);
-        }
-        else
-        {
-            int charWidth = _display.textWidth(String(c).c_str());
-            if (currentX + charWidth > dialogX + dialogWidth - 8)
-            {
-                lineY += lineHeight;
-                currentX = messageX;
-                _display.setCursor(currentX, lineY);
-            }
-            _display.print(c);
-            currentX += charWidth;
-        }
-    }
-
-    // Draw button at bottom
-    int buttonWidth = 60;
-    int buttonHeight = 22;
-    int buttonX = dialogX + (dialogWidth - buttonWidth) / 2;
-    int buttonY = dialogY + dialogHeight - buttonHeight - 8;
-
-    _display.fillRoundRect(buttonX, buttonY, buttonWidth, buttonHeight,
-                           3, COLOR_ACCENT_PRIMARY);
-
-    // Button label
-    _display.setTextColor(COLOR_TEXT_PRIMARY);
-    _display.setFont(&fonts::Font0);
-    int labelWidth = _display.textWidth(buttonLabel);
-    int labelX = buttonX + (buttonWidth - labelWidth) / 2;
-    int labelY = buttonY + (buttonHeight - 8) / 2;
-    _display.setCursor(labelX, labelY);
-    _display.print(buttonLabel);
-
-    // Draw hint that Button A dismisses
-    _display.setTextColor(COLOR_TEXT_MUTED);
-    _display.setFont(&fonts::Font0);
-    const char *hint = "Press front button";
-    int hintWidth = _display.textWidth(hint);
-    int hintX = dialogX + (dialogWidth - hintWidth) / 2;
-    int hintY = buttonY + buttonHeight + 4;
-    _display.setCursor(hintX, hintY);
-    _display.print(hint);
-
-    _display.endWrite();
-    _display.display();
-}
-
-bool UI::isInfoDialogVisible() const
-{
-    return _infoDialogVisible;
-}
-
-void UI::dismissInfoDialog()
-{
-    _infoDialogVisible = false;
-    _needsFullRedraw = true;
 }

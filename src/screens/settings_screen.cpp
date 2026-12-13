@@ -8,6 +8,7 @@
 #include <M5Unified.h>
 #include "screens/settings_screen.h"
 #include "screen_manager.h"
+#include "app.h"
 #include "persistence.h"
 #include "app_state.h"
 #include "config.h"
@@ -138,7 +139,7 @@ void SettingsScreen::onButtonPower() {
 
 void SettingsScreen::onButtonPowerHold() {
     Serial.println("[SettingsScreen] Power hold - power off");
-    M5.Power.powerOff();
+    App::instance().powerOff();
 }
 
 // ============================================================================
@@ -228,7 +229,7 @@ void SettingsScreen::onPowerOffDialogResult(DialogResult result, void* userData)
     if (result == DialogResult::BUTTON_2) {
         // User selected "Power off"
         Serial.println("[SettingsScreen] Power off confirmed");
-        M5.Power.powerOff();
+        App::instance().powerOff();
     }
     // BUTTON_1 (Cancel) - do nothing, dialog closes automatically
 }

@@ -8,12 +8,10 @@
 #include <M5Unified.h>
 #include "screens/parent_screen.h"
 #include "screen_manager.h"
-#include "persistence.h"
+#include "app.h"
 #include "app_state.h"
-#include "network.h"
 #include "config.h"
 #include "sound.h"
-#include "timer.h"
 #include <Arduino.h>
 
 // Define the static constexpr array
@@ -23,12 +21,10 @@ constexpr uint8_t ParentScreen::EXPECTED_SEQUENCE[SEQUENCE_LENGTH];
 // Constructor
 // ============================================================================
 
-ParentScreen::ParentScreen(M5GFX& display, UI& ui, ScreenTimer& timer)
+ParentScreen::ParentScreen(M5GFX& display, UI& ui)
     : _display(display)
     , _ui(ui)
-    , _timer(timer)
     , _screenManager(nullptr)
-    , _networkManager(nullptr)
     , _isUnlocked(false)
     , _sequenceIndex(0)
 {
@@ -36,10 +32,6 @@ ParentScreen::ParentScreen(M5GFX& display, UI& ui, ScreenTimer& timer)
 
 void ParentScreen::setScreenManager(ScreenManager* manager) {
     _screenManager = manager;
-}
-
-void ParentScreen::setNetworkManager(NetworkManager* network) {
-    _networkManager = network;
 }
 
 // ============================================================================
@@ -111,11 +103,15 @@ void ParentScreen::onButtonA() {
         _ui.flashMenuItem(_menu, _menu.getSelectedIndex());
         M5.delay(MENU_FLASH_DURATION_MS);
         
-        // Activate the item
+        // Activate the item. This may navigate to another screen.
         _menu.activateSelected();
         
-        // Redraw menu
-        drawMenu();
+        if (_screenManager && _screenManager->getCurrentScreenType() != ScreenType::PARENT) {
+            return;
+        }
+        if (_menu.isVisible()) {
+            drawMenu();
+        }
     } else if (!_isUnlocked) {
         // Not unlocked - process as sequence input
         processSequenceButton(0);  // 0 = A
@@ -156,7 +152,7 @@ void ParentScreen::onButtonPower() {
 
 void ParentScreen::onButtonPowerHold() {
     Serial.println("[ParentScreen] Power hold - power off");
-    M5.Power.powerOff();
+    App::instance().powerOff();
 }
 
 // ============================================================================
@@ -326,24 +322,12 @@ void ParentScreen::onLogoutSelected(int itemIndex, void* userData) {
 
 void ParentScreen::handleResetTime() {
     Serial.println("[ParentScreen] Reset time activated");
-    
-    // Reset consumed time in timer
-    _timer.setConsumedTodaySeconds(0);
-    
-    // Save to persistence
-    uint8_t weekday = AppState::getInstance().getCurrentWeekday();
-    PersistenceManager::getInstance().saveConsumedToday(0, weekday);
-    
-    Serial.println("[ParentScreen] Consumed time reset to 0");
-    
-    // Show confirmation notification
+
+    App::instance().resetConsumedToday();
+
+    // showNotification holds the message on screen for its duration.
     _ui.showNotification("Time reset", 1500);
-    
-    // Hide the menu
     _menu.hide();
-    
-    // Wait for notification and redraw
-    M5.delay(1500);
     draw();
 }
 
@@ -356,34 +340,14 @@ void ParentScreen::navigateToChangeChild() {
 }
 
 void ParentScreen::handleLogout() {
-    Serial.println("[ParentScreen] Logout activated");
-    
-    // Clear persistence and reset state
-    AppState& appState = AppState::getInstance();
-    appState.clearPersistence();
+    Serial.println("[ParentScreen] Wipe & Reset activated");
 
-    _ui.showNotification("Logging out", 0);
-    
-    // Clear NTP Sync Time and Resync
-    PersistenceManager::getInstance().saveLastNtpSyncTime(0);
-    Serial.println("[ParentScreen] Cleared NTP sync time");
-    
-    if (_networkManager) {
-        if (_networkManager->ensureConnected()) {
-            Serial.println("[ParentScreen] Re-syncing NTP time...");
-            _networkManager->syncTimeAndSetRTC(true);  // Force sync
-        } else {
-            Serial.println("[ParentScreen] Could not connect for NTP resync");
-        }
-    }
-    
-    // Debug print to verify cleared
-    PersistenceManager::getInstance().debugPrint();
-    
+    // Clears the pairing and all stored state, and asks for a fresh time
+    // sync, which runs in the background.
+    App::instance().logout();
+
     _ui.showNotification("Logged out", 1000);
-    M5.delay(1000);
-    
-    // Navigate to login screen
+
     if (_screenManager) {
         _screenManager->navigateTo(ScreenType::LOGIN);
     }

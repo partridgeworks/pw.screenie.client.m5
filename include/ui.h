@@ -21,7 +21,7 @@
 #include <M5GFX.h>
 #include "config.h"
 #include "network.h"
-#include "timer.h"  // For TimerState enum
+#include "screen_timer.h"  // For TimerState enum
 
 // Forward declarations
 class ScreenTimer;
@@ -107,26 +107,8 @@ public:
      */
     void showNotification(const char* message, uint32_t durationMs = 2000);
 
-    /**
-     * Show a full-screen info dialog
-     * @param title Dialog title/header
-     * @param message Main message text
-     * @param buttonLabel Label for the action button (default "OK")
-     */
-    void showInfoDialog(const char* title, 
-                        const char* message, 
-                        const char* buttonLabel = "OK");
 
-    /**
-     * Check if an info dialog is currently displayed
-     * @return true if dialog is showing
-     */
-    bool isInfoDialogVisible() const;
 
-    /**
-     * Dismiss the current info dialog
-     */
-    void dismissInfoDialog();
 
     /**
      * Update the network status indicator in the header
@@ -183,7 +165,6 @@ private:
     
     bool _needsFullRedraw;
     uint32_t _lastUpdateMs;
-    bool _infoDialogVisible;
     NetworkStatus _currentNetworkStatus;
     
     // Header layout state

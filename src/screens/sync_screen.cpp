@@ -8,6 +8,7 @@
 #include <M5Unified.h>
 #include "screens/sync_screen.h"
 #include "screen_manager.h"
+#include "app.h"
 #include "config.h"
 #include <Arduino.h>
 #include <cmath>
@@ -109,7 +110,7 @@ void SyncScreen::onButtonPower() {
 void SyncScreen::onButtonPowerHold() {
     // Allow power off even during sync
     Serial.println("[SyncScreen] Power hold - powering off");
-    M5.Power.powerOff();
+    App::instance().powerOff();
 }
 
 // ============================================================================

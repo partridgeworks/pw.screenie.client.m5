@@ -184,6 +184,21 @@ void ScreenManager::draw() {
 }
 
 // ============================================================================
+// Background Events
+// ============================================================================
+
+void ScreenManager::notify(AppEvent event, const NetResult* result) {
+    if (event == AppEvent::STATE_CHANGED && _dialog.isVisible()) {
+        return;
+    }
+    
+    Screen* screen = getCurrentScreen();
+    if (screen != nullptr) {
+        screen->onAppEvent(event, result);
+    }
+}
+
+// ============================================================================
 // Input Routing
 // ============================================================================
 

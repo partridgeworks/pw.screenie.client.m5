@@ -128,6 +128,11 @@ constexpr uint32_t MINIMUM_SESSION_DURATION_SECONDS = 5 * 60;  // 5 minutes
 // and the session is forgotten (no time deducted from allowance)
 constexpr uint32_t MISTAKEN_SESSION_DURATION_SECS = 5;
 
+// Tell the server a session is in progress once it is this old. Set to the
+// mistaken-session threshold: from then on the session cannot be cancelled
+// and is certain to be recorded.
+constexpr uint32_t SESSION_ANNOUNCE_AFTER_SECS = MISTAKEN_SESSION_DURATION_SECS;
+
 // ============================================================================
 // API CONFIGURATION
 // ============================================================================
@@ -149,9 +154,6 @@ constexpr uint32_t LOGIN_POLL_TIMEOUT_MS = 300000;    // 5 minute timeout
 // More-time request polling (R4.4, R4.5)
 constexpr uint32_t MORE_TIME_POLL_INTERVAL_MS = 10000;  // Poll every 10 seconds
 constexpr uint32_t MORE_TIME_POLL_TIMEOUT_MS = 300000;  // 5 minute timeout
-
-// Screen time usage sync interval (R6.5) - how often to record usage to API
-constexpr uint32_t USAGE_SYNC_INTERVAL_MS = 180000;   // Every 3 minutes
 
 // ============================================================================
 // NETWORK CONFIGURATION
@@ -184,11 +186,16 @@ inline bool isWifiConfigured() {
            strlen(WIFI_SSID) > 0;
 }
 
-// NTP configuration
-#define NTP_TIMEZONE  "GMT0"              // UTC timezone
+// Time configuration
+// Day boundaries and the displayed date use UK local time. The clock chip
+// and all stored timestamps stay in UTC.
+#define APP_TIMEZONE  "GMT0BST,M3.5.0/1,M10.5.0"   // Europe/London
 #define NTP_SERVER1   "0.pool.ntp.org"
 #define NTP_SERVER2   "1.pool.ntp.org"
 #define NTP_SERVER3   "2.pool.ntp.org"
+
+// Any clock reading earlier than this cannot be right (2026-01-01 00:00 UTC).
+constexpr int64_t CLOCK_MIN_VALID_EPOCH = 1767225600;
 
 // Connection timeouts
 constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 10000;  // 10 seconds
@@ -197,11 +204,23 @@ constexpr uint32_t NTP_SYNC_TIMEOUT_MS = 8000;       // 8 seconds
 // WiFi Lifecycle Management (R5)
 constexpr uint32_t WIFI_KEEPALIVE_MS = 120000;     // Keep WiFi alive for 120 seconds (2 mins) after last operation (R5.2)
 
-// NTP Sync Frequency Control (Phase 6.7)
-// Only sync with NTP if this many hours have passed since last sync
+// Routine clock sync: only when this many hours have passed since the last
+// one. An untrusted clock is always synced, regardless of this interval.
 constexpr uint8_t NTP_SYNC_INTERVAL_HOURS = 72;
 
+// Re-fetch today's allowance on wake if the last fetch is older than this.
+constexpr uint32_t ALLOWANCE_REFRESH_INTERVAL_SECS = 60 * 60;
 
+// Background network task
+constexpr uint32_t NET_TASK_STACK_BYTES = 16384;
+constexpr uint32_t NET_BUSY_MAX_AWAKE_MS = 45000;    // Longest a single request may delay sleep
+
+// How long to keep actively polling (and stay awake) for a "more time" answer.
+// After this the request is still remembered and checked on each wake.
+constexpr uint32_t GRANT_ACTIVE_POLL_SECS = 300;
+
+// Battery level (percent) at or below which a warning is shown.
+constexpr int LOW_BATTERY_PERCENT = 10;
 
 // ============================================================================
 // USER CONFIGURATION

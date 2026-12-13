@@ -8,6 +8,7 @@
 #include <M5Unified.h>
 #include "screens/brightness_screen.h"
 #include "screen_manager.h"
+#include "app.h"
 #include "persistence.h"
 #include "config.h"
 #include "sound.h"
@@ -101,7 +102,7 @@ void BrightnessScreen::onButtonPower() {
 
 void BrightnessScreen::onButtonPowerHold() {
     Serial.println("[BrightnessScreen] Power hold - power off");
-    M5.Power.powerOff();
+    App::instance().powerOff();
 }
 
 // ============================================================================

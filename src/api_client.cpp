@@ -1,1071 +1,435 @@
 /**
- * api_client.cpp - REST API Client implementation
- * 
- * Uses HTTPClient for HTTP requests and ArduinoJson for JSON parsing.
- * Implements real API calls to the Screenie backend.
- * 
- * @author Screen Time Tracker
- * @version 2.0
+ * api_client.cpp - REST client for the Screenie server (runs on the network task).
  */
-
 #include "api_client.h"
-#include "network.h"
+
 #include <Arduino.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <WiFiClientSecure.h>
-#include <cstring>
+#include <string.h>
 #include <time.h>
-#include <M5Unified.h>
 
-// Initialize static counter for unique mock device codes
-uint32_t ApiClient::_mockDeviceCodeCounter = 1000;
+#include "network.h"
+#include "core_time.h"
+#include "day_state.h"
 
-// HTTP timeout in milliseconds
-constexpr uint32_t HTTP_TIMEOUT_MS = 10000;
+static constexpr uint32_t HTTP_TIMEOUT_MS = 10000;
+static constexpr size_t RESPONSE_BUFFER_SIZE = 8192;
 
-// Response buffer size (increased to handle larger API responses like screentime)
-constexpr size_t RESPONSE_BUFFER_SIZE = 8192;
+static constexpr const char* ENDPOINT_DEVICE_CODE = "pairing/devicecode";
+static constexpr const char* ENDPOINT_FAMILY = "family/default";
+static constexpr const char* ENDPOINT_TIME_PROBE = "me";
+static constexpr const char* ENDPOINT_SCREENTIME = "family/%s/child/%s/screentime/on-date/%s";
+static constexpr const char* ENDPOINT_SCHEDULE = "family/%s/child/%s/screentime/allowances";
+static constexpr const char* ENDPOINT_SESSION = "family/%s/child/%s/session";
+static constexpr const char* ENDPOINT_GRANT = "family/%s/child/%s/grant";
+static constexpr const char* ENDPOINT_GRANT_STATUS = "grant/%s";
 
-// ============================================================================
-// Constructor / Initialization
-// ============================================================================
+static void copyText(char* destination, size_t size, const char* source) {
+    strncpy(destination, source ? source : "", size - 1);
+    destination[size - 1] = '\0';
+}
 
 ApiClient::ApiClient()
-    : _network(nullptr)
-    , _mockMode(false)  // Default to real API mode
+    : _wifi(nullptr)
     , _secureClient(nullptr)
     , _responseBuffer(nullptr)
-    , _mockLoginStartMs(0)
-    , _mockLoginDelayMs(8000)
-    , _mockMoreTimeGranted(true)
-    , _mockMoreTimeMinutes(30)
-    , _mockMoreTimeStartMs(0)
 {
     _baseUrl[0] = '\0';
-    _apiKey[0] = '\0';
-    _familyId[0] = '\0';
-    
-    // Allocate on heap to avoid stack overflow
-    // WiFiClientSecure uses ~16KB for SSL buffers
-    _secureClient = new WiFiClientSecure();
-    _secureClient->setInsecure();  // Skip certificate verification (for development)
-    
-    // Allocate response buffer on heap
-    _responseBuffer = new char[RESPONSE_BUFFER_SIZE];
 }
 
-void ApiClient::begin(NetworkManager& network, const char* baseUrl) {
-    _network = &network;
-    strncpy(_baseUrl, baseUrl, sizeof(_baseUrl) - 1);
-    _baseUrl[sizeof(_baseUrl) - 1] = '\0';
-    
-    Serial.printf("[ApiClient] Initialized with base URL: %s\n", _baseUrl);
-    Serial.printf("[ApiClient] Mock mode: %s\n", _mockMode ? "ENABLED" : "DISABLED");
-}
+void ApiClient::begin(WifiLink& wifi, const char* baseUrl) {
+    _wifi = &wifi;
+    copyText(_baseUrl, sizeof(_baseUrl), baseUrl);
 
-void ApiClient::setApiKey(const char* apiKey) {
-    strncpy(_apiKey, apiKey, sizeof(_apiKey) - 1);
-    _apiKey[sizeof(_apiKey) - 1] = '\0';
-    Serial.printf("[ApiClient] API key set: %s...%s\n", 
-                  strlen(_apiKey) > 8 ? "***" : _apiKey,
-                  strlen(_apiKey) > 8 ? (_apiKey + strlen(_apiKey) - 4) : "");
-}
+    // Heap allocated: the TLS client and response buffer are too large for a task stack.
+    if (_secureClient == nullptr) {
+        _secureClient = new WiFiClientSecure();
+        // NOTE: certificate verification is disabled, as it was before this
+        // rewrite. Enabling it needs a CA bundle or pinned root certificate.
+        _secureClient->setInsecure();
+    }
+    if (_responseBuffer == nullptr) {
+        _responseBuffer = new char[RESPONSE_BUFFER_SIZE];
+    }
 
-const char* ApiClient::getApiKey() const {
-    return _apiKey;
-}
-
-bool ApiClient::hasApiKey() const {
-    return _apiKey[0] != '\0';
-}
-
-void ApiClient::setFamilyId(const char* familyId) {
-    strncpy(_familyId, familyId, sizeof(_familyId) - 1);
-    _familyId[sizeof(_familyId) - 1] = '\0';
-    Serial.printf("[ApiClient] Family ID set: %s\n", _familyId);
-}
-
-const char* ApiClient::getFamilyId() const {
-    return _familyId;
-}
-
-bool ApiClient::hasFamilyId() const {
-    return _familyId[0] != '\0';
+    Serial.printf("[Api] Base URL: %s\n", _baseUrl);
 }
 
 // ============================================================================
-// HTTP Helper Methods
+// Dispatch
 // ============================================================================
 
-bool ApiClient::ensureConnected() {
-    if (_network == nullptr) {
-        Serial.println("[ApiClient] ERROR: NetworkManager not set");
-        return false;
+void ApiClient::execute(const NetRequest& request, NetResult& result) {
+    memset(&result, 0, sizeof(result));
+    result.job = request.job;
+    result.seq = request.seq;
+    result.error = NetError::TRANSPORT;
+    for (int i = 0; i < 7; i++) {
+        result.weekMinutes[i] = WEEK_MINUTES_UNKNOWN;
     }
-    
-    return _network->ensureConnected();
+
+    if (_wifi == nullptr || _secureClient == nullptr || _responseBuffer == nullptr) {
+        return;
+    }
+
+    if (!isWifiConfigured()) {
+        result.error = NetError::WIFI_NOT_CONFIGURED;
+        return;
+    }
+    if (!_wifi->ensureConnected()) {
+        result.error = NetError::NO_WIFI;
+        return;
+    }
+
+    switch (request.job) {
+        case NetJob::SYNC_CLOCK:      syncClock(result); break;
+        case NetJob::FETCH_ALLOWANCE: fetchAllowance(request, result); break;
+        case NetJob::FETCH_SCHEDULE:  fetchSchedule(request, result); break;
+        case NetJob::PUSH_SESSION:    pushSession(request, result); break;
+        case NetJob::REQUEST_GRANT:   requestGrant(request, result); break;
+        case NetJob::POLL_GRANT:      pollGrant(request, result); break;
+        case NetJob::PAIR_INIT:       pairInit(result); break;
+        case NetJob::PAIR_POLL:       pairPoll(request, result); break;
+        case NetJob::FETCH_FAMILY:    fetchFamily(request, result); break;
+        default:                      result.error = NetError::CLIENT; break;
+    }
 }
 
-int ApiClient::httpGet(const char* endpoint, char* responseBuffer, size_t bufferSize, bool authenticated) {
-    if (!ensureConnected()) {
-        Serial.println("[ApiClient] Cannot make GET request - not connected");
-        return -1;
-    }
-    
-    // Build full URL
+// ============================================================================
+// HTTP
+// ============================================================================
+
+int ApiClient::http(const char* endpoint, const char* body, const char* apiKey, NetResult& result) {
     char url[256];
     snprintf(url, sizeof(url), "%s%s", _baseUrl, endpoint);
-    
-    Serial.printf("[ApiClient] GET %s\n", url);
-    
-    // Use heap-allocated WiFiClientSecure to avoid stack overflow
-    HTTPClient http;
-    http.setTimeout(HTTP_TIMEOUT_MS);
-    
-    if (!http.begin(*_secureClient, url)) {
-        Serial.println("[ApiClient] Failed to begin HTTP connection");
-        return -2;
+    Serial.printf("[Api] %s %s\n", body ? "POST" : "GET", url);
+
+    _responseBuffer[0] = '\0';
+
+    HTTPClient client;
+    client.setTimeout(HTTP_TIMEOUT_MS);
+    if (!client.begin(*_secureClient, url)) {
+        Serial.println("[Api] Could not start request");
+        return -1;
     }
-    
-    // Add headers
-    http.addHeader("Content-Type", "application/json");
-    http.addHeader("Accept", "application/json");
-    
-    if (authenticated && hasApiKey()) {
-        http.addHeader("X-API-Key", _apiKey);
+
+    static const char* collected[] = {"Date"};
+    client.collectHeaders(collected, 1);
+    client.addHeader("Content-Type", "application/json");
+    client.addHeader("Accept", "application/json");
+    if (apiKey != nullptr && apiKey[0] != '\0') {
+        client.addHeader("X-API-Key", apiKey);
     }
-    
-    // Make request
-    int httpCode = http.GET();
-    
+
+    int httpCode = body ? client.POST(String(body)) : client.GET();
+
     if (httpCode > 0) {
-        // Got a response
-        String payload = http.getString();
-        size_t len = payload.length();
-        if (len >= bufferSize) {
-            len = bufferSize - 1;
+        result.httpCode = (int16_t)httpCode;
+
+        String payload = client.getString();
+        size_t length = payload.length();
+        if (length >= RESPONSE_BUFFER_SIZE) {
+            length = RESPONSE_BUFFER_SIZE - 1;
         }
-        memcpy(responseBuffer, payload.c_str(), len);
-        responseBuffer[len] = '\0';
-        
-        Serial.printf("[ApiClient] Response (%d): %s\n", httpCode, 
-                      len > 200 ? "(truncated)" : responseBuffer);
+        memcpy(_responseBuffer, payload.c_str(), length);
+        _responseBuffer[length] = '\0';
+
+        // Every response carries the server's idea of the time.
+        String dateHeader = client.header("Date");
+        if (dateHeader.length() > 0) {
+            result.serverTime = (int64_t)core::parseHttpDate(dateHeader.c_str());
+        }
+        Serial.printf("[Api] HTTP %d (%u bytes)\n", httpCode, (unsigned)length);
     } else {
-        Serial.printf("[ApiClient] GET failed, error: %s\n", http.errorToString(httpCode).c_str());
-        responseBuffer[0] = '\0';
+        Serial.printf("[Api] Request failed: %s\n", client.errorToString(httpCode).c_str());
     }
-    
-    http.end();
+
+    client.end();
     return httpCode;
 }
 
-int ApiClient::httpPost(const char* endpoint, const char* body, char* responseBuffer, size_t bufferSize, bool authenticated) {
-    if (!ensureConnected()) {
-        Serial.println("[ApiClient] Cannot make POST request - not connected");
-        return -1;
-    }
-    
-    // Build full URL
-    char url[256];
-    snprintf(url, sizeof(url), "%s%s", _baseUrl, endpoint);
-    
-    Serial.printf("[ApiClient] POST %s\n", url);
-    if (body && body[0]) {
-        Serial.printf("[ApiClient] Body: %s\n", body);
-    }
-    
-    // Use heap-allocated WiFiClientSecure to avoid stack overflow
-    HTTPClient http;
-    http.setTimeout(HTTP_TIMEOUT_MS);
-    
-    if (!http.begin(*_secureClient, url)) {
-        Serial.println("[ApiClient] Failed to begin HTTP connection");
-        return -2;
-    }
-    
-    // Add headers
-    http.addHeader("Content-Type", "application/json");
-    http.addHeader("Accept", "application/json");
-    
-    if (authenticated && hasApiKey()) {
-        http.addHeader("X-API-Key", _apiKey);
-    }
-    
-    // Make request
-    int httpCode;
-    if (body && body[0]) {
-        httpCode = http.POST(body);
+bool ApiClient::classify(int httpCode, NetResult& result) {
+    if (httpCode <= 0) {
+        result.error = NetError::TRANSPORT;
+    } else if (httpCode >= 200 && httpCode < 300) {
+        result.error = NetError::OK;
+        return true;
+    } else if (httpCode == 401 || httpCode == 403) {
+        result.error = NetError::AUTH;
+    } else if (httpCode >= 500) {
+        result.error = NetError::SERVER;
     } else {
-        httpCode = http.POST("");  // Empty body
+        result.error = NetError::CLIENT;
     }
-    
-    if (httpCode > 0) {
-        // Got a response
-        String payload = http.getString();
-        size_t len = payload.length();
-        if (len >= bufferSize) {
-            len = bufferSize - 1;
-        }
-        memcpy(responseBuffer, payload.c_str(), len);
-        responseBuffer[len] = '\0';
-        
-        Serial.printf("[ApiClient] Response (%d): %s\n", httpCode,
-                      len > 200 ? "(truncated)" : responseBuffer);
+    return false;
+}
+
+// ============================================================================
+// Jobs
+// ============================================================================
+
+void ApiClient::syncClock(NetResult& result) {
+    result.ntpTime = (int64_t)_wifi->ntpTime();
+    if (result.ntpTime > 0) {
+        result.error = NetError::OK;
+        return;
+    }
+
+    // NTP can be blocked on some networks. Any HTTPS response from the server
+    // carries a Date header, so ask for one. The status code does not matter.
+    Serial.println("[Api] NTP failed - reading the time from the server instead");
+    http(ENDPOINT_TIME_PROBE, nullptr, nullptr, result);
+    result.error = (result.serverTime > 0) ? NetError::OK : NetError::TRANSPORT;
+}
+
+void ApiClient::fetchAllowance(const NetRequest& request, NetResult& result) {
+    char endpoint[200];
+    snprintf(endpoint, sizeof(endpoint), ENDPOINT_SCREENTIME,
+             request.familyId, request.childId, request.date);
+
+    if (!classify(http(endpoint, nullptr, request.apiKey, result), result)) return;
+
+    JsonDocument doc;
+    if (deserializeJson(doc, _responseBuffer)) {
+        result.error = NetError::PARSE;
+        return;
+    }
+
+    // The server must be answering for the date that was asked for.
+    const char* answeredDate = doc["date"] | "";
+    if (strcmp(answeredDate, request.date) != 0) {
+        Serial.printf("[Api] Allowance is for '%s', expected '%s'\n", answeredDate, request.date);
+        result.error = NetError::PARSE;
+        return;
+    }
+
+    JsonObject effective = doc["effectiveAllowance"];
+    if (effective.isNull()) {
+        result.error = NetError::PARSE;
+        return;
+    }
+
+    if (effective["effectiveAllowedMinutes"].isNull()) {
+        result.unlimited = true;
+        result.allowanceMinutes = 0;
     } else {
-        Serial.printf("[ApiClient] POST failed, error: %s\n", http.errorToString(httpCode).c_str());
-        responseBuffer[0] = '\0';
+        result.unlimited = false;
+        int minutes = effective["effectiveAllowedMinutes"] | 0;
+        result.allowanceMinutes = minutes > 0 ? (uint32_t)minutes : 0;
     }
-    
-    http.end();
-    return httpCode;
+    Serial.printf("[Api] Allowance for %s: %lu min (unlimited=%d)\n",
+                  request.date, (unsigned long)result.allowanceMinutes, result.unlimited);
 }
 
-void ApiClient::getTodayDateString(char* buffer, size_t bufferSize) {
-    // Get current time from RTC
-    auto dt = M5.Rtc.getDateTime();
-    snprintf(buffer, bufferSize, "%04d-%02d-%02d", 
-             dt.date.year, dt.date.month, dt.date.date);
-}
+void ApiClient::fetchSchedule(const NetRequest& request, NetResult& result) {
+    char endpoint[200];
+    snprintf(endpoint, sizeof(endpoint), ENDPOINT_SCHEDULE, request.familyId, request.childId);
 
-void ApiClient::parseTimeString(const char* timeStr, uint8_t& outHour, uint8_t& outMinute) {
-    // Parse "HH:MM" format
-    outHour = 0;
-    outMinute = 0;
-    
-    if (timeStr && strlen(timeStr) >= 5) {
-        char hourStr[3] = {timeStr[0], timeStr[1], '\0'};
-        char minStr[3] = {timeStr[3], timeStr[4], '\0'};
-        outHour = (uint8_t)atoi(hourStr);
-        outMinute = (uint8_t)atoi(minStr);
-    }
-}
+    if (!classify(http(endpoint, nullptr, request.apiKey, result), result)) return;
 
-// ============================================================================
-// Authentication
-// ============================================================================
-
-DeviceCodeResponse ApiClient::initiateLogin() {
-    Serial.println("[ApiClient] Initiating login...");
-    
-    if (_mockMode) {
-        return mockInitiateLogin();
-    }
-    
-    DeviceCodeResponse response;
-    
-    // GET /api/pairing/devicecode (use heap-allocated buffer)
-    int httpCode = httpGet(API_ENDPOINT_DEVICE_CODE, _responseBuffer, RESPONSE_BUFFER_SIZE, false);
-    
-    if (httpCode != 200) {
-        response.success = false;
-        snprintf(response.errorMessage, sizeof(response.errorMessage), 
-                 "HTTP error: %d", httpCode);
-        return response;
-    }
-    
-    // Parse JSON response
     JsonDocument doc;
-    DeserializationError error = deserializeJson(doc, _responseBuffer);
-    
-    if (error) {
-        response.success = false;
-        snprintf(response.errorMessage, sizeof(response.errorMessage),
-                 "JSON parse error: %s", error.c_str());
-        return response;
+    if (deserializeJson(doc, _responseBuffer)) {
+        result.error = NetError::PARSE;
+        return;
     }
-    
-    // Extract pairing code
-    const char* pairingCode = doc["pairingCode"] | "";
-    if (strlen(pairingCode) == 0) {
-        response.success = false;
-        strncpy(response.errorMessage, "No pairing code in response", sizeof(response.errorMessage) - 1);
-        return response;
-    }
-    
-    // Populate response
-    response.success = true;
-    strncpy(response.pairingCode, pairingCode, sizeof(response.pairingCode) - 1);
-    response.pairingCode[sizeof(response.pairingCode) - 1] = '\0';
-    
-    // Copy to compatibility fields
-    strncpy(response.deviceCode, response.pairingCode, sizeof(response.deviceCode) - 1);
-    strncpy(response.userCode, response.pairingCode, sizeof(response.userCode) - 1);
-    
-    // Build QR code URL
-    snprintf(response.qrCodeUrl, sizeof(response.qrCodeUrl), 
-             "%s%s", API_PAIRING_BASE_URL, response.pairingCode);
-    
-    // Parse expiration if present
-    // expiresAt is ISO date string, we'll just use default 300 seconds
-    response.expiresInSeconds = 300;
-    response.pollIntervalSeconds = 5;
-    
-    Serial.printf("[ApiClient] Login initiated, pairing code: %s\n", response.pairingCode);
-    Serial.printf("[ApiClient] QR URL: %s\n", response.qrCodeUrl);
-    
-    return response;
-}
 
-LoginPollResult ApiClient::pollLoginStatus(const char* pairingCode) {
-    Serial.printf("[ApiClient] Polling login status for: %s\n", pairingCode);
-    
-    if (_mockMode) {
-        return mockPollLoginStatus(pairingCode);
+    JsonObject schedule = doc["allowance"]["schedule"];
+    if (schedule.isNull()) {
+        result.error = NetError::PARSE;
+        return;
     }
-    
-    LoginPollResult result;
-    
-    // Build endpoint: POST /api/pairing/devicecode/{pairingCode}
-    char endpoint[128];
-    snprintf(endpoint, sizeof(endpoint), "%s/%s", API_ENDPOINT_DEVICE_CODE, pairingCode);
-    
-    int httpCode = httpPost(endpoint, nullptr, _responseBuffer, RESPONSE_BUFFER_SIZE, false);
-    
-    if (httpCode != 200) {
-        result.success = false;
-        result.pending = false;
-        snprintf(result.errorMessage, sizeof(result.errorMessage),
-                 "HTTP error: %d", httpCode);
-        return result;
-    }
-    
-    // Parse JSON response
-    JsonDocument doc;
-    DeserializationError error = deserializeJson(doc, _responseBuffer);
-    
-    if (error) {
-        result.success = false;
-        result.pending = false;
-        snprintf(result.errorMessage, sizeof(result.errorMessage),
-                 "JSON parse error: %s", error.c_str());
-        return result;
-    }
-    
-    // Extract status
-    const char* status = doc["status"] | "";
-    Serial.printf("[ApiClient] Poll status: %s\n", status);
-    
-    result.success = true;
-    
-    // Pairing lifecycle: issued -> linked -> paired
-    // - "issued": waiting for user to scan QR code
-    // - "linked": user scanned, API key will be issued on next poll  
-    // - "paired": API key received, pairing complete
-    // - "expired": code expired, need to request new one
-    
-    if (strcmp(status, "paired") == 0) {
-        // Login complete - device is paired and we have the API key
-        result.pending = false;
-        result.linked = true;
-        
-        // Extract API key
-        const char* apiKey = doc["apiKey"] | "";
-        strncpy(result.apiKey, apiKey, sizeof(result.apiKey) - 1);
-        result.apiKey[sizeof(result.apiKey) - 1] = '\0';
-        
-        // Extract username if present
-        const char* userName = doc["userName"] | "User";
-        strncpy(result.username, userName, sizeof(result.username) - 1);
-        result.username[sizeof(result.username) - 1] = '\0';
-        
-        Serial.printf("[ApiClient] Login complete! API key received.\n");
-    } else if (strcmp(status, "expired") == 0) {
-        // Pairing code expired - need to request a new one
-        result.pending = false;
-        result.expired = true;
-        strncpy(result.errorMessage, "Pairing code expired. Please try again.", sizeof(result.errorMessage) - 1);
-    } else if (strcmp(status, "issued") == 0 || strcmp(status, "linked") == 0) {
-        // Still in progress:
-        // - "issued": waiting for user to scan QR
-        // - "linked": user scanned, waiting for next poll to get API key
-        result.pending = true;
-        Serial.printf("[ApiClient] Pairing in progress (status=%s), continue polling...\n", status);
-    } else {
-        // Unknown status - treat as pending to be safe
-        result.pending = true;
-        Serial.printf("[ApiClient] Unknown pairing status '%s', continue polling...\n", status);
-    }
-    
-    return result;
-}
 
-void ApiClient::logout() {
-    Serial.println("[ApiClient] Logging out...");
-    
-    // Clear local state
-    _apiKey[0] = '\0';
-    _familyId[0] = '\0';
-    
-    Serial.println("[ApiClient] Logout complete");
-}
-
-// ============================================================================
-// Family Members
-// ============================================================================
-
-FamilyGroupResult ApiClient::getFamilyGroup() {
-    Serial.println("[ApiClient] Getting family group...");
-    
-    if (_mockMode) {
-        return mockGetFamilyGroup();
-    }
-    
-    FamilyGroupResult result;
-    
-    // GET /api/family
-    int httpCode = httpGet(API_ENDPOINT_FAMILY, _responseBuffer, RESPONSE_BUFFER_SIZE, true);
-    
-    if (httpCode != 200) {
-        result.success = false;
-        snprintf(result.errorMessage, sizeof(result.errorMessage),
-                 "HTTP error: %d", httpCode);
-        return result;
-    }
-    
-    // Parse JSON response
-    JsonDocument doc;
-    DeserializationError error = deserializeJson(doc, _responseBuffer);
-    
-    if (error) {
-        result.success = false;
-        snprintf(result.errorMessage, sizeof(result.errorMessage),
-                 "JSON parse error: %s", error.c_str());
-        return result;
-    }
-    
-    result.success = true;
-    
-    // Extract family group info
-    JsonObject familyGroup = doc["familyGroup"];
-    const char* familyId = familyGroup["_id"] | "";
-    const char* familyName = familyGroup["name"] | "";
-    
-    strncpy(result.familyId, familyId, sizeof(result.familyId) - 1);
-    result.familyId[sizeof(result.familyId) - 1] = '\0';
-    
-    strncpy(result.familyName, familyName, sizeof(result.familyName) - 1);
-    result.familyName[sizeof(result.familyName) - 1] = '\0';
-    
-    // Store family ID for later use
-    setFamilyId(result.familyId);
-    
-    // Extract members
-    JsonArray members = doc["members"];
-    result.memberCount = 0;
-    
-    for (JsonObject member : members) {
-        if (result.memberCount >= 10) break;
-        
-        FamilyMember& fm = result.members[result.memberCount];
-        
-        const char* userId = member["userId"] | "";
-        const char* name = member["name"] | "";
-        const char* avatarName = member["avatarName"] | "";
-        const char* position = member["position"] | "";
-        
-        strncpy(fm.id, userId, sizeof(fm.id) - 1);
-        fm.id[sizeof(fm.id) - 1] = '\0';
-        
-        strncpy(fm.name, name, sizeof(fm.name) - 1);
-        fm.name[sizeof(fm.name) - 1] = '\0';
-        
-        strncpy(fm.avatarName, avatarName, sizeof(fm.avatarName) - 1);
-        fm.avatarName[sizeof(fm.avatarName) - 1] = '\0';
-        
-        strncpy(fm.position, position, sizeof(fm.position) - 1);
-        fm.position[sizeof(fm.position) - 1] = '\0';
-        
-        // Extract initial from name
-        fm.initial = (name && name[0]) ? name[0] : '?';
-        
-        result.memberCount++;
-    }
-    
-    Serial.printf("[ApiClient] Family group loaded: %s (%s), %d members\n",
-                  result.familyName, result.familyId, result.memberCount);
-    
-    return result;
-}
-
-bool ApiClient::getFamilyMembers(FamilyMember* members, int maxCount, int& outCount) {
-    Serial.println("[ApiClient] Getting family members...");
-    
-    if (_mockMode) {
-        return mockGetFamilyMembers(members, maxCount, outCount);
-    }
-    
-    // Allocate on heap to avoid stack overflow (FamilyGroupResult is ~1KB)
-    FamilyGroupResult* groupResult = new FamilyGroupResult();
-    if (groupResult == nullptr) {
-        Serial.println("[ApiClient] Failed to allocate FamilyGroupResult");
-        outCount = 0;
-        return false;
-    }
-    
-    // Get full family group
-    *groupResult = getFamilyGroup();
-    
-    if (!groupResult->success) {
-        outCount = 0;
-        delete groupResult;
-        return false;
-    }
-    
-    // Filter to children only
-    outCount = 0;
-    for (int i = 0; i < groupResult->memberCount && outCount < maxCount; i++) {
-        if (groupResult->members[i].isChild()) {
-            members[outCount] = groupResult->members[i];
-            outCount++;
-        }
-    }
-    
-    Serial.printf("[ApiClient] Returned %d children\n", outCount);
-    delete groupResult;
-    return true;
-}
-
-// ============================================================================
-// Screen Time
-// ============================================================================
-
-AllowanceResult ApiClient::getTodayAllowance(const char* childId) {
-    Serial.printf("[ApiClient] Getting today's allowance for child: %s\n", childId);
-    
-    // Log the API key being used (masked for security)
-    if (hasApiKey()) {
-        size_t keyLen = strlen(_apiKey);
-        if (keyLen > 8) {
-            Serial.printf("[ApiClient] Using API key: %.4s...%s (len=%zu)\n", 
-                          _apiKey, _apiKey + keyLen - 4, keyLen);
+    // Index 0 = Sunday, to match tm_wday.
+    static const char* const DAY_NAMES[7] = {
+        "sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"
+    };
+    for (int i = 0; i < 7; i++) {
+        JsonObject day = schedule[DAY_NAMES[i]];
+        if (day.isNull()) {
+            result.weekMinutes[i] = WEEK_MINUTES_UNKNOWN;
+        } else if (day["allowedMinutes"].isNull()) {
+            result.weekMinutes[i] = WEEK_MINUTES_UNLIMITED;
         } else {
-            Serial.printf("[ApiClient] Using API key: %s (len=%zu)\n", _apiKey, keyLen);
+            int minutes = day["allowedMinutes"] | 0;
+            if (minutes < 0) minutes = 0;
+            if (minutes > 1440) minutes = 1440;
+            result.weekMinutes[i] = (int16_t)minutes;
         }
-    } else {
-        Serial.println("[ApiClient] WARNING: No API key set!");
     }
-    
-    if (_mockMode) {
-        return mockGetTodayAllowance(childId);
-    }
-    
-    AllowanceResult result;
-    
-    // Check we have family ID
-    if (!hasFamilyId()) {
-        result.success = false;
-        strncpy(result.errorMessage, "Family ID not set", sizeof(result.errorMessage) - 1);
-        return result;
-    }
-    
-    // Get today's date
-    char dateStr[16];
-    getTodayDateString(dateStr, sizeof(dateStr));
-    
-    // Build endpoint: family/{familyId}/child/{childId}/screentime/on-date/{date}
-    char endpoint[256];
-    snprintf(endpoint, sizeof(endpoint), API_ENDPOINT_SCREENTIME_TEMPLATE,
-             _familyId, childId, dateStr);
-    
-    Serial.printf("[ApiClient] Requesting: %s%s\n", _baseUrl, endpoint);
-    
-    int httpCode = httpGet(endpoint, _responseBuffer, RESPONSE_BUFFER_SIZE, true);
-    
-    if (httpCode != 200) {
-        result.success = false;
-        snprintf(result.errorMessage, sizeof(result.errorMessage),
-                 "HTTP error: %d", httpCode);
-        return result;
-    }
-    
-    // Log raw response for debugging
-    Serial.println("[ApiClient] === RAW ALLOWANCE RESPONSE ===");
-    Serial.println(_responseBuffer);
-    Serial.println("[ApiClient] === END RAW RESPONSE ===");
-    
-    // Parse JSON response
-    JsonDocument doc;
-    DeserializationError error = deserializeJson(doc, _responseBuffer);
-    
-    if (error) {
-        result.success = false;
-        snprintf(result.errorMessage, sizeof(result.errorMessage),
-                 "JSON parse error: %s", error.c_str());
-        return result;
-    }
-    
-    result.success = true;
-    
-    // Extract effective allowance
-    JsonObject effectiveAllowance = doc["effectiveAllowance"];
-    
-    // Check if effectiveAllowedMinutes is null (unlimited time)
-    if (effectiveAllowance["effectiveAllowedMinutes"].isNull()) {
-        result.hasUnlimitedAllowance = true;
-        result.dailyAllowanceMinutes = 0;  // Set to 0 when unlimited
-        Serial.println("[ApiClient] Unlimited allowance detected (effectiveAllowedMinutes is null)");
-    } else {
-        result.hasUnlimitedAllowance = false;
-        result.dailyAllowanceMinutes = effectiveAllowance["effectiveAllowedMinutes"] | 0;
-    }
-    
-    result.totalBonusMinutes = effectiveAllowance["totalBonusMinutes"] | 0;
-    
-    // Parse wake/bed times (handle null values with defaults)
-    const char* wakeUp = effectiveAllowance["effectiveWakeUpTime"] | "07:00";
-    const char* bedTime = effectiveAllowance["effectiveBedTime"] | "21:00";
-    parseTimeString(wakeUp, result.wakeUpHour, result.wakeUpMinute);
-    parseTimeString(bedTime, result.bedTimeHour, result.bedTimeMinute);
-    
-    // usedTodayMinutes is not in this API response, default to 0
-    result.usedTodayMinutes = 0;
-    
-    Serial.printf("[ApiClient] Allowance: %lu min (unlimited=%d), bonus: %lu min, wake: %02d:%02d, bed: %02d:%02d\n",
-                  (unsigned long)result.dailyAllowanceMinutes,
-                  result.hasUnlimitedAllowance,
-                  (unsigned long)result.totalBonusMinutes,
-                  result.wakeUpHour, result.wakeUpMinute,
-                  result.bedTimeHour, result.bedTimeMinute);
-    
-    return result;
 }
 
-bool ApiClient::recordScreenTimeUsed(const char* childId, uint32_t minutesUsed) {
-    Serial.printf("[ApiClient] Recording %lu minutes used for child: %s\n", 
-                  (unsigned long)minutesUsed, childId);
-    
-    // TODO: Implement screen time usage recording when API endpoint is available
-    // For now, just log and return success
-    Serial.println("[ApiClient] Usage recording not yet implemented");
-    return true;
+// The server stores one record per (family, child, startedAt). Sending the
+// same session again updates that record, so an "active" report followed by
+// a "completed" one, or a retried upload, never creates a duplicate.
+void ApiClient::pushSession(const NetRequest& request, NetResult& result) {
+    time_t start = (time_t)request.sessionStart;
+    struct tm utc;
+    gmtime_r(&start, &utc);
+
+    char body[128];
+    snprintf(body, sizeof(body),
+             "{\"duration\":%lu,\"startedAt\":\"%04d-%02d-%02d %02d:%02d:%02dZ\",\"status\":\"%s\"}",
+             (unsigned long)request.durationMinutes,
+             utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
+             utc.tm_hour, utc.tm_min, utc.tm_sec,
+             request.sessionActive ? "active" : "completed");
+
+    char endpoint[200];
+    snprintf(endpoint, sizeof(endpoint), ENDPOINT_SESSION, request.familyId, request.childId);
+
+    classify(http(endpoint, body, request.apiKey, result), result);
 }
 
-ConsumedTimeResult ApiClient::pushConsumedTime(const char* childId, uint32_t sessionDurationMinutes, time_t sessionStartTime) {
-    Serial.printf("[ApiClient] Pushing session: %lu minutes, started at %ld for child: %s\n",
-                  (unsigned long)sessionDurationMinutes, (long)sessionStartTime, childId);
-    
-    ConsumedTimeResult result;
-    
-    // Check we have family ID
-    if (!hasFamilyId()) {
-        result.success = false;
-        strncpy(result.errorMessage, "Family ID not set", sizeof(result.errorMessage) - 1);
-        Serial.println("[ApiClient] pushConsumedTime failed: no family ID");
-        return result;
-    }
-    
-    // Check for valid child ID
-    if (childId == nullptr || childId[0] == '\0') {
-        result.success = false;
-        strncpy(result.errorMessage, "Child ID not set", sizeof(result.errorMessage) - 1);
-        Serial.println("[ApiClient] pushConsumedTime failed: no child ID");
-        return result;
-    }
-    
-    // Check for valid session start time
-    if (sessionStartTime == 0) {
-        result.success = false;
-        strncpy(result.errorMessage, "Session start time not set", sizeof(result.errorMessage) - 1);
-        Serial.println("[ApiClient] pushConsumedTime failed: no session start time");
-        return result;
-    }
-    
-    // Mock mode returns success without making HTTP call
-    if (_mockMode) {
-        Serial.printf("[ApiClient] Mock: pushed session %lu minutes\n",
-                      (unsigned long)sessionDurationMinutes);
-        result.success = true;
-        return result;
-    }
-    
-    // Format sessionStartTime as ISO 8601 string: "YYYY-MM-DD HH:MM:SSZ"
-    struct tm* timeInfo = gmtime(&sessionStartTime);
-    char startedAtStr[32];
-    snprintf(startedAtStr, sizeof(startedAtStr), "%04d-%02d-%02d %02d:%02d:%02dZ",
-             timeInfo->tm_year + 1900,
-             timeInfo->tm_mon + 1,
-             timeInfo->tm_mday,
-             timeInfo->tm_hour,
-             timeInfo->tm_min,
-             timeInfo->tm_sec);
-    
-    // Build endpoint: family/{familyId}/child/{childId}/session/
-    char endpoint[256];
-    snprintf(endpoint, sizeof(endpoint), API_ENDPOINT_SESSION_TEMPLATE,
-             _familyId, childId);
-    
-    // Build request body: { "duration": N, "startedAt": "YYYY-MM-DD HH:MM:SSZ" }
-    char requestBody[128];
-    snprintf(requestBody, sizeof(requestBody), "{\"duration\":%lu,\"startedAt\":\"%s\"}", 
-             (unsigned long)sessionDurationMinutes, startedAtStr);
-    
-    // Make the POST request
-    int httpCode = httpPost(endpoint, requestBody, _responseBuffer, RESPONSE_BUFFER_SIZE, true);
-    
-    if (httpCode >= 200 && httpCode < 300) {
-        result.success = true;
-        Serial.printf("[ApiClient] Session pushed successfully (HTTP %d)\n", httpCode);
-    } else {
-        result.success = false;
-        snprintf(result.errorMessage, sizeof(result.errorMessage),
-                 "HTTP error: %d", httpCode);
-        Serial.printf("[ApiClient] pushConsumedTime failed: HTTP %d\n", httpCode);
-    }
-    
-    return result;
-}
-
-// ============================================================================
-// Request More Time
-// ============================================================================
-
-MoreTimeRequestResult ApiClient::requestAdditionalTime(const char* childId, 
-                                                         const char* childName,
-                                                         uint32_t bonusMinutes) {
-    Serial.printf("[ApiClient] Requesting %lu more minutes for child: %s\n", 
-                  (unsigned long)bonusMinutes, childId);
-    
-    if (_mockMode) {
-        return mockRequestAdditionalTime(childId);
-    }
-    
-    MoreTimeRequestResult result;
-    
-    // Check we have family ID
-    if (!hasFamilyId()) {
-        result.success = false;
-        strncpy(result.errorMessage, "Family ID not set", sizeof(result.errorMessage) - 1);
-        return result;
-    }
-    
-    // Get today's date
-    char dateStr[16];
-    getTodayDateString(dateStr, sizeof(dateStr));
-    
-    // Build request body
+void ApiClient::requestGrant(const NetRequest& request, NetResult& result) {
     JsonDocument requestDoc;
-    requestDoc["applicableDate"] = dateStr;
-    requestDoc["bonusMinutes"] = bonusMinutes;
+    requestDoc["applicableDate"] = request.date;
+    requestDoc["bonusMinutes"] = request.bonusMinutes;
     requestDoc["overrideWakeUpTime"] = nullptr;
     requestDoc["overrideBedTime"] = nullptr;
     requestDoc["status"] = "requested";
-    
-    // Build notes
+
     char notes[64];
-    if (childName && childName[0]) {
-        snprintf(notes, sizeof(notes), "requested by %s via screenie stick", childName);
+    if (request.childName[0] != '\0') {
+        snprintf(notes, sizeof(notes), "requested by %s via screenie stick", request.childName);
     } else {
-        strncpy(notes, "requested via screenie stick", sizeof(notes) - 1);
+        copyText(notes, sizeof(notes), "requested via screenie stick");
     }
     requestDoc["notes"] = notes;
-    
-    char requestBody[256];
-    serializeJson(requestDoc, requestBody, sizeof(requestBody));
-    
-    // Build endpoint: family/{familyId}/child/{childId}/grant
-    char endpoint[256];
-    snprintf(endpoint, sizeof(endpoint), API_ENDPOINT_GRANT_TEMPLATE,
-             _familyId, childId);
-    
-    int httpCode = httpPost(endpoint, requestBody, _responseBuffer, RESPONSE_BUFFER_SIZE, true);
-    
-    if (httpCode != 200 && httpCode != 201) {
-        result.success = false;
-        snprintf(result.errorMessage, sizeof(result.errorMessage),
-                 "HTTP error: %d", httpCode);
-        return result;
-    }
-    
-    // Parse JSON response
+
+    char body[256];
+    serializeJson(requestDoc, body, sizeof(body));
+
+    char endpoint[200];
+    snprintf(endpoint, sizeof(endpoint), ENDPOINT_GRANT, request.familyId, request.childId);
+
+    if (!classify(http(endpoint, body, request.apiKey, result), result)) return;
+
     JsonDocument doc;
-    DeserializationError error = deserializeJson(doc, _responseBuffer);
-    
-    if (error) {
-        result.success = false;
-        snprintf(result.errorMessage, sizeof(result.errorMessage),
-                 "JSON parse error: %s", error.c_str());
-        return result;
+    if (deserializeJson(doc, _responseBuffer)) {
+        result.error = NetError::PARSE;
+        return;
     }
-    
-    result.success = true;
-    
-    // Extract grant ID and status from response
-    // Response format: { "grant": { "_id": "...", "status": "..." }, "id": "..." }
+
     const char* grantId = doc["grant"]["_id"] | "";
-    const char* status = doc["grant"]["status"] | "requested";
-    
-    strncpy(result.requestId, grantId, sizeof(result.requestId) - 1);
-    result.requestId[sizeof(result.requestId) - 1] = '\0';
-    
-    strncpy(result.status, status, sizeof(result.status) - 1);
-    result.status[sizeof(result.status) - 1] = '\0';
-    
-    Serial.printf("[ApiClient] More time request submitted, grant ID: %s, status: %s\n",
-                  result.requestId, result.status);
-    
-    return result;
+    if (grantId[0] == '\0') {
+        result.error = NetError::PARSE;
+        return;
+    }
+    copyText(result.id, sizeof(result.id), grantId);
+    result.pending = true;
 }
 
-MoreTimePollResult ApiClient::pollMoreTimeStatus(const char* requestId) {
-    Serial.printf("[ApiClient] Polling more time status for: %s\n", requestId);
-    
-    if (_mockMode) {
-        return mockPollMoreTimeStatus(requestId);
-    }
-    
-    MoreTimePollResult result;
-    
-    // Build endpoint: grant/{grantId}
-    char endpoint[128];
-    snprintf(endpoint, sizeof(endpoint), API_ENDPOINT_GRANT_STATUS_TEMPLATE, requestId);
-    
-    int httpCode = httpGet(endpoint, _responseBuffer, RESPONSE_BUFFER_SIZE, true);
-    
-    if (httpCode != 200) {
-        result.success = false;
-        result.pending = false;
-        snprintf(result.errorMessage, sizeof(result.errorMessage),
-                 "HTTP error: %d", httpCode);
-        return result;
-    }
-    
-    // Parse JSON response
+void ApiClient::pollGrant(const NetRequest& request, NetResult& result) {
+    copyText(result.id, sizeof(result.id), request.id);
+
+    char endpoint[96];
+    snprintf(endpoint, sizeof(endpoint), ENDPOINT_GRANT_STATUS, request.id);
+
+    if (!classify(http(endpoint, nullptr, request.apiKey, result), result)) return;
+
     JsonDocument doc;
-    DeserializationError error = deserializeJson(doc, _responseBuffer);
-    
-    if (error) {
-        result.success = false;
-        result.pending = false;
-        snprintf(result.errorMessage, sizeof(result.errorMessage),
-                 "JSON parse error: %s", error.c_str());
-        return result;
+    if (deserializeJson(doc, _responseBuffer)) {
+        result.error = NetError::PARSE;
+        return;
     }
-    
-    result.success = true;
-    
-    // Extract status and bonus minutes from grant object
-    // Response format: { "grant": { "status": "...", "bonusMinutes": N, ... } }
+
     const char* status = doc["grant"]["status"] | "";
-    result.additionalMinutes = doc["grant"]["bonusMinutes"] | 0;
-    
-    Serial.printf("[ApiClient] Grant status: %s, bonus: %lu min\n",
-                  status, (unsigned long)result.additionalMinutes);
-    
+    int bonus = doc["grant"]["bonusMinutes"] | 0;
+    result.bonusMinutes = bonus > 0 ? (uint32_t)bonus : 0;
+
     if (strcmp(status, "granted") == 0) {
-        result.pending = false;
         result.granted = true;
     } else if (strcmp(status, "rejected") == 0) {
-        result.pending = false;
         result.denied = true;
     } else {
-        // "requested" or other = still pending
         result.pending = true;
     }
-    
-    return result;
+    Serial.printf("[Api] Grant %s: %s\n", request.id, status);
 }
 
-// ============================================================================
-// Mock Control
-// ============================================================================
+void ApiClient::pairInit(NetResult& result) {
+    if (!classify(http(ENDPOINT_DEVICE_CODE, nullptr, nullptr, result), result)) return;
 
-void ApiClient::setMockMode(bool enabled) {
-    _mockMode = enabled;
-    Serial.printf("[ApiClient] Mock mode: %s\n", enabled ? "ENABLED" : "DISABLED");
-}
-
-bool ApiClient::isMockMode() const {
-    return _mockMode;
-}
-
-void ApiClient::setMockLoginDelay(uint32_t delayMs) {
-    _mockLoginDelayMs = delayMs;
-}
-
-void ApiClient::setMockMoreTimeResponse(bool granted, uint32_t additionalMinutes) {
-    _mockMoreTimeGranted = granted;
-    _mockMoreTimeMinutes = additionalMinutes;
-}
-
-// ============================================================================
-// Mock Response Generators
-// ============================================================================
-
-DeviceCodeResponse ApiClient::mockInitiateLogin() {
-    DeviceCodeResponse response;
-    response.success = true;
-    
-    // Generate a unique device code
-    snprintf(response.pairingCode, sizeof(response.pairingCode), 
-             "MOCK%04lu", (unsigned long)(_mockDeviceCodeCounter++ % 10000));
-    
-    // Copy to compatibility fields
-    strncpy(response.deviceCode, response.pairingCode, sizeof(response.deviceCode) - 1);
-    strncpy(response.userCode, response.pairingCode, sizeof(response.userCode) - 1);
-    
-    // Build the QR code URL
-    snprintf(response.qrCodeUrl, sizeof(response.qrCodeUrl), 
-             "%s%s", API_PAIRING_BASE_URL, response.pairingCode);
-    
-    response.expiresInSeconds = 300;
-    response.pollIntervalSeconds = 5;
-    
-    // Start the mock login timer
-    _mockLoginStartMs = millis();
-    
-    Serial.printf("[ApiClient] Mock login initiated:\n");
-    Serial.printf("  Pairing code: %s\n", response.pairingCode);
-    Serial.printf("  QR URL: %s\n", response.qrCodeUrl);
-    Serial.printf("  Will succeed in %lu ms\n", (unsigned long)_mockLoginDelayMs);
-    
-    return response;
-}
-
-LoginPollResult ApiClient::mockPollLoginStatus(const char* pairingCode) {
-    LoginPollResult result;
-    result.success = true;
-    
-    // Check if enough time has passed
-    uint32_t elapsed = millis() - _mockLoginStartMs;
-    
-    if (elapsed >= _mockLoginDelayMs) {
-        // Login complete!
-        result.pending = false;
-        result.linked = true;
-        strncpy(result.apiKey, "mock-api-key-xyz789", sizeof(result.apiKey) - 1);
-        strncpy(result.username, "MockUser", sizeof(result.username) - 1);
-        Serial.printf("[ApiClient] Mock login complete after %lu ms\n", elapsed);
-    } else {
-        // Still pending
-        result.pending = true;
-        Serial.printf("[ApiClient] Mock login pending... (%lu/%lu ms)\n", 
-                      elapsed, (unsigned long)_mockLoginDelayMs);
+    JsonDocument doc;
+    if (deserializeJson(doc, _responseBuffer)) {
+        result.error = NetError::PARSE;
+        return;
     }
-    
-    return result;
-}
 
-FamilyGroupResult ApiClient::mockGetFamilyGroup() {
-    FamilyGroupResult result;
-    result.success = true;
-    
-    strncpy(result.familyId, "mock-family-001", sizeof(result.familyId) - 1);
-    strncpy(result.familyName, "Mock Family", sizeof(result.familyName) - 1);
-    
-    // Add mock members
-    const char* names[] = {"Mock Parent", "Sophie", "Oliver", "Emma"};
-    const char* ids[] = {"parent-001", "child-001", "child-002", "child-003"};
-    const char* positions[] = {"parent", "child", "child", "child"};
-    const char* avatars[] = {"", "1F3B1_color.png", "1F680_color.png", "1F348_color.png"};
-    
-    result.memberCount = 4;
-    for (int i = 0; i < 4; i++) {
-        strncpy(result.members[i].id, ids[i], sizeof(result.members[i].id) - 1);
-        strncpy(result.members[i].name, names[i], sizeof(result.members[i].name) - 1);
-        strncpy(result.members[i].avatarName, avatars[i], sizeof(result.members[i].avatarName) - 1);
-        strncpy(result.members[i].position, positions[i], sizeof(result.members[i].position) - 1);
-        result.members[i].initial = names[i][0];
+    const char* pairingCode = doc["pairingCode"] | "";
+    if (pairingCode[0] == '\0') {
+        result.error = NetError::PARSE;
+        return;
     }
-    
-    // Store family ID
-    setFamilyId(result.familyId);
-    
-    Serial.printf("[ApiClient] Mock: Returned family with %d members\n", result.memberCount);
-    return result;
+    copyText(result.id, sizeof(result.id), pairingCode);
+    result.pending = true;
 }
 
-bool ApiClient::mockGetFamilyMembers(FamilyMember* members, int maxCount, int& outCount) {
-    FamilyGroupResult groupResult = mockGetFamilyGroup();
-    
-    // Filter to children only
-    outCount = 0;
-    for (int i = 0; i < groupResult.memberCount && outCount < maxCount; i++) {
-        if (groupResult.members[i].isChild()) {
-            members[outCount] = groupResult.members[i];
-            outCount++;
+void ApiClient::pairPoll(const NetRequest& request, NetResult& result) {
+    copyText(result.id, sizeof(result.id), request.id);
+
+    char endpoint[96];
+    snprintf(endpoint, sizeof(endpoint), "%s/%s", ENDPOINT_DEVICE_CODE, request.id);
+
+    if (!classify(http(endpoint, "", nullptr, result), result)) return;
+
+    JsonDocument doc;
+    if (deserializeJson(doc, _responseBuffer)) {
+        result.error = NetError::PARSE;
+        return;
+    }
+
+    // Pairing lifecycle: issued -> linked -> paired, or expired.
+    const char* status = doc["status"] | "";
+    if (strcmp(status, "paired") == 0) {
+        const char* apiKey = doc["apiKey"] | "";
+        if (apiKey[0] == '\0') {
+            result.error = NetError::PARSE;
+            return;
         }
-    }
-    
-    Serial.printf("[ApiClient] Mock: Returned %d children\n", outCount);
-    return true;
-}
-
-AllowanceResult ApiClient::mockGetTodayAllowance(const char* childId) {
-    AllowanceResult result;
-    result.success = true;
-    
-    // Different allowances based on child ID for testing
-    if (strcmp(childId, "child-001") == 0) {
-        result.dailyAllowanceMinutes = 120;  // 2 hours
-        result.usedTodayMinutes = 30;
-    } else if (strcmp(childId, "child-002") == 0) {
-        result.dailyAllowanceMinutes = 90;   // 1.5 hours
-        result.usedTodayMinutes = 0;
+        copyText(result.apiKey, sizeof(result.apiKey), apiKey);
+        copyText(result.username, sizeof(result.username), doc["userName"] | "User");
+        result.granted = true;
+    } else if (strcmp(status, "expired") == 0) {
+        result.expired = true;
     } else {
-        result.dailyAllowanceMinutes = 60;   // 1 hour
-        result.usedTodayMinutes = 15;
-    }
-    
-    result.wakeUpHour = 7;
-    result.wakeUpMinute = 0;
-    result.bedTimeHour = 21;
-    result.bedTimeMinute = 0;
-    result.totalBonusMinutes = 0;
-    
-    Serial.printf("[ApiClient] Mock allowance: %lu min allowed, %lu min used\n",
-                  (unsigned long)result.dailyAllowanceMinutes,
-                  (unsigned long)result.usedTodayMinutes);
-    
-    return result;
-}
-
-MoreTimeRequestResult ApiClient::mockRequestAdditionalTime(const char* childId) {
-    MoreTimeRequestResult result;
-    result.success = true;
-    
-    // Generate a request ID
-    snprintf(result.requestId, sizeof(result.requestId), 
-             "req-%lu", (unsigned long)(millis() % 1000000));
-    strncpy(result.status, "requested", sizeof(result.status) - 1);
-    
-    // Start the more-time polling timer
-    _mockMoreTimeStartMs = millis();
-    
-    Serial.printf("[ApiClient] Mock more-time request created: %s\n", result.requestId);
-    Serial.printf("[ApiClient] Will be %s after 10 seconds\n", 
-                  _mockMoreTimeGranted ? "GRANTED" : "DENIED");
-    
-    return result;
-}
-
-MoreTimePollResult ApiClient::mockPollMoreTimeStatus(const char* requestId) {
-    MoreTimePollResult result;
-    result.success = true;
-    
-    // Simulate 10-second delay before decision
-    const uint32_t MOCK_DECISION_DELAY_MS = 10000;
-    uint32_t elapsed = millis() - _mockMoreTimeStartMs;
-    
-    if (elapsed >= MOCK_DECISION_DELAY_MS) {
-        // Decision made
-        result.pending = false;
-        
-        if (_mockMoreTimeGranted) {
-            result.granted = true;
-            result.additionalMinutes = _mockMoreTimeMinutes;
-            Serial.printf("[ApiClient] Mock more-time GRANTED: +%lu minutes\n",
-                          (unsigned long)_mockMoreTimeMinutes);
-        } else {
-            result.denied = true;
-            Serial.println("[ApiClient] Mock more-time DENIED");
-        }
-    } else {
-        // Still pending
         result.pending = true;
-        Serial.printf("[ApiClient] Mock more-time pending... (%lu/%lu ms)\n",
-                      elapsed, MOCK_DECISION_DELAY_MS);
     }
-    
-    return result;
+    Serial.printf("[Api] Pairing status: %s\n", status);
+}
+
+void ApiClient::fetchFamily(const NetRequest& request, NetResult& result) {
+    if (!classify(http(ENDPOINT_FAMILY, nullptr, request.apiKey, result), result)) return;
+
+    JsonDocument doc;
+    if (deserializeJson(doc, _responseBuffer)) {
+        result.error = NetError::PARSE;
+        return;
+    }
+
+    const char* familyId = doc["familyGroup"]["_id"] | "";
+    if (familyId[0] == '\0') {
+        result.error = NetError::PARSE;
+        return;
+    }
+    copyText(result.familyId, sizeof(result.familyId), familyId);
+
+    result.memberCount = 0;
+    JsonArray members = doc["members"];
+    for (JsonObject member : members) {
+        if (result.memberCount >= NET_MAX_MEMBERS) break;
+
+        const char* position = member["position"] | "";
+        if (strcmp(position, "child") != 0) continue;
+
+        const char* name = member["name"] | "";
+        NetFamilyMember& out = result.members[result.memberCount++];
+        copyText(out.id, sizeof(out.id), member["userId"] | "");
+        copyText(out.name, sizeof(out.name), name);
+        copyText(out.avatarName, sizeof(out.avatarName), member["avatarName"] | "");
+        out.initial = name[0] ? name[0] : '?';
+    }
+    Serial.printf("[Api] Family %s: %d children\n", result.familyId, result.memberCount);
 }

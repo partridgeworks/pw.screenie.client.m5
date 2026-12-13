@@ -121,6 +121,17 @@ public:
     void draw();
     
     // ========================================================================
+    // Background Events
+    // ========================================================================
+    
+    /**
+     * Deliver a background event to the current screen. Redraw requests are
+     * held back while a dialog covers the screen (the screen redraws when
+     * the dialog closes).
+     */
+    void notify(AppEvent event, const NetResult* result = nullptr);
+    
+    // ========================================================================
     // Input Routing
     // ========================================================================
     

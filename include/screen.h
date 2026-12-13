@@ -15,10 +15,26 @@
 #ifndef SCREEN_H
 #define SCREEN_H
 
+#include <stdint.h>
 #include <M5GFX.h>
 
 // Forward declaration
 class DropdownMenu;
+struct NetResult;
+
+/**
+ * AppEvent - Something that happened in the background, delivered to the
+ * current screen so it can update what it shows.
+ */
+enum class AppEvent : uint8_t {
+    STATE_CHANGED,   // Allowance, day, clock or status changed: redraw
+    PAIR_CODE,       // result->id holds the pairing code
+    PAIR_FAILED,
+    PAIR_EXPIRED,
+    PAIR_SUCCESS,
+    FAMILY_LOADED,   // result->members / result->familyId are set
+    FAMILY_FAILED
+};
 
 /**
  * Screen - Abstract base class for all screens
@@ -71,6 +87,16 @@ public:
      * Should draw all visible elements
      */
     virtual void draw() = 0;
+    
+    // ========================================================================
+    // Background Events
+    // ========================================================================
+    
+    /**
+     * Called when something changed in the background (see AppEvent).
+     * @param result Details for network-driven events, otherwise nullptr
+     */
+    virtual void onAppEvent(AppEvent event, const NetResult* result) {}
     
     // ========================================================================
     // Input Handling

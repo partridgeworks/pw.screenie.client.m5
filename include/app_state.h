@@ -49,46 +49,6 @@ struct UserSession {
     }
 };
 
-/**
- * ScreenTimeData - Screen time tracking data
- */
-struct ScreenTimeData {
-    uint32_t dailyAllowanceSeconds;      // Today's total allowed screen time
-    uint32_t usedTodaySeconds;           // Time used today (for syncing)
-    uint32_t remainingSeconds;           // Time remaining
-    bool isActive;                       // Timer currently running
-    uint8_t lastActiveWeekday;           // 0-6 (Sun-Sat) for day-change detection
-    int64_t lastSyncTimestamp;           // Unix timestamp of last sync
-    bool hasUnlimitedAllowance;          // true = no time restriction for today (null from API)
-    
-    ScreenTimeData()
-        : dailyAllowanceSeconds(0)       // 0 = not yet fetched from API
-        , usedTodaySeconds(0)
-        , remainingSeconds(0)
-        , isActive(false)
-        , lastActiveWeekday(0xFF)        // 0xFF = not set
-        , lastSyncTimestamp(0)
-        , hasUnlimitedAllowance(false)
-    {}
-};
-
-/**
- * DaySchedule - Wake/bedtime schedule (future use)
- * Returned by API but currently ignored
- */
-struct DaySchedule {
-    uint8_t wakeUpHour;
-    uint8_t wakeUpMinute;
-    uint8_t bedTimeHour;
-    uint8_t bedTimeMinute;
-    
-    DaySchedule()
-        : wakeUpHour(7)
-        , wakeUpMinute(0)
-        , bedTimeHour(21)
-        , bedTimeMinute(0)
-    {}
-};
 
 // ============================================================================
 // AppState Singleton
@@ -149,17 +109,6 @@ public:
     const char* getDisplayName() const;
     
     // ========================================================================
-    // Screen Time
-    // ========================================================================
-    
-    /**
-     * Get screen time data
-     * @return Reference to screen time data
-     */
-    ScreenTimeData& getScreenTime();
-    const ScreenTimeData& getScreenTime() const;
-    
-    // ========================================================================
     // Network Status
     // ========================================================================
     
@@ -174,29 +123,6 @@ public:
      * @param status New status
      */
     void setNetworkStatus(NetworkStatus status);
-    
-    // ========================================================================
-    // Day Change Detection
-    // ========================================================================
-    
-    /**
-     * Check if the weekday has changed since last recorded
-     * Compares current RTC weekday to lastActiveWeekday
-     * @return true if weekday has changed (new day)
-     */
-    bool hasWeekdayChanged() const;
-    
-    /**
-     * Update the last active weekday to current day
-     * Call this after syncing on a new day
-     */
-    void updateLastActiveWeekday();
-    
-    /**
-     * Get current weekday from RTC
-     * @return 0-6 (Sunday-Saturday)
-     */
-    uint8_t getCurrentWeekday() const;
     
     // ========================================================================
     // Screen Flow
@@ -228,20 +154,6 @@ public:
     bool saveSessionToPersistence();
     
     /**
-     * Save weekday to persistent storage
-     * Call this after day change detection and sync
-     * @return true if save successful
-     */
-    bool saveWeekdayToPersistence();
-    
-    /**
-     * Save screen time allowance to persistent storage
-     * Call this after fetching new allowance from API
-     * @return true if save successful
-     */
-    bool saveAllowanceToPersistence();
-    
-    /**
      * Clear all persistent data (logout)
      * Clears session and resets state to defaults
      * @return true if clear successful
@@ -255,8 +167,6 @@ private:
     AppState();
     
     UserSession _session;
-    ScreenTimeData _screenTime;
-    DaySchedule _schedule;
     NetworkStatus _networkStatus;
 };
 

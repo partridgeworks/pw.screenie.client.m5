@@ -9,6 +9,7 @@
 #include <LittleFS.h>
 #include "screens/select_child_screen.h"
 #include "screen_manager.h"
+#include "app.h"
 #include "app_state.h"
 #include "sound.h"
 #include "config.h"
@@ -21,23 +22,17 @@
 SelectChildScreen::SelectChildScreen(M5GFX& display)
     : _display(display)
     , _screenManager(nullptr)
-    , _apiClient(nullptr)
     , _memberCount(0)
     , _currentIndex(0)
     , _loading(false)
+    , _loadFailed(false)
 {
-    // Clear members array
-    for (int i = 0; i < MAX_MEMBERS; i++) {
-        _members[i] = FamilyMember();
-    }
+    memset(_members, 0, sizeof(_members));
+    _familyId[0] = '\0';
 }
 
 void SelectChildScreen::setScreenManager(ScreenManager* manager) {
     _screenManager = manager;
-}
-
-void SelectChildScreen::setApiClient(ApiClient* api) {
-    _apiClient = api;
 }
 
 // ============================================================================
@@ -46,28 +41,36 @@ void SelectChildScreen::setApiClient(ApiClient* api) {
 
 void SelectChildScreen::onEnter() {
     Serial.println("[SelectChildScreen] onEnter");
-    
-    // Reset state
+    requestMembers();
+    draw();
+}
+
+void SelectChildScreen::requestMembers() {
     _currentIndex = 0;
+    _memberCount = 0;
     _loading = true;
-    
-    // Draw loading state
-    draw();
-    
-    // Try to load members from API, fall back to mock if not available
-    if (_apiClient != nullptr) {
-        if (!loadMembersFromApi()) {
-            Serial.println("[SelectChildScreen] API load failed, using mock data");
-            loadMockMembers();
+    _loadFailed = false;
+    // Runs in the background. The answer arrives as AppEvent::FAMILY_LOADED.
+    App::instance().sync().requestFamily();
+}
+
+void SelectChildScreen::onAppEvent(AppEvent event, const NetResult* result) {
+    if (event == AppEvent::FAMILY_LOADED && result != nullptr) {
+        _memberCount = result->memberCount > MAX_MEMBERS ? MAX_MEMBERS : result->memberCount;
+        for (int i = 0; i < _memberCount; i++) {
+            _members[i] = result->members[i];
         }
-    } else {
-        Serial.println("[SelectChildScreen] No API client, using mock data");
-        loadMockMembers();
+        strncpy(_familyId, result->familyId, sizeof(_familyId) - 1);
+        _familyId[sizeof(_familyId) - 1] = '\0';
+        _loading = false;
+        _loadFailed = false;
+        draw();
+    } else if (event == AppEvent::FAMILY_FAILED) {
+        _memberCount = 0;
+        _loading = false;
+        _loadFailed = true;
+        draw();
     }
-    _loading = false;
-    
-    // Redraw with members
-    draw();
 }
 
 void SelectChildScreen::onExit() {
@@ -98,11 +101,16 @@ void SelectChildScreen::draw() {
             drawChevrons();
         }
     } else {
-        // No members - show error
         _display.setTextColor(COLOR_TEXT_SECONDARY);
         _display.setFont(&fonts::Font2);
-        _display.setCursor(SCREEN_WIDTH / 2 - 50, SCREEN_HEIGHT / 2);
-        _display.print("No children found");
+        _display.setTextDatum(middle_center);
+        if (_loadFailed) {
+            _display.drawString("Could not load children", SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2 - 10);
+            _display.drawString("Press front button to retry", SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2 + 12);
+        } else {
+            _display.drawString("No children found", SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2);
+        }
+        _display.setTextDatum(top_left);
     }
     
     _display.endWrite();
@@ -119,6 +127,10 @@ void SelectChildScreen::onButtonA() {
         Serial.printf("[SelectChildScreen] Selected: %s\n", _members[_currentIndex].name);
         playButtonBeep();
         confirmSelection();
+    } else if (!_loading && _loadFailed) {
+        playButtonBeep();
+        requestMembers();
+        draw();
     }
 }
 
@@ -140,66 +152,7 @@ void SelectChildScreen::onButtonPower() {
 
 void SelectChildScreen::onButtonPowerHold() {
     Serial.println("[SelectChildScreen] Power hold - powering off");
-    M5.Power.powerOff();
-}
-
-// ============================================================================
-// Mock Data
-// ============================================================================
-
-void SelectChildScreen::loadMockMembers() {
-    // Create mock family members for testing
-    _memberCount = 3;
-    
-    // Child 1
-    strncpy(_members[0].id, "child-001", sizeof(_members[0].id));
-    strncpy(_members[0].name, "Sophie", sizeof(_members[0].name));
-    strncpy(_members[0].position, "child", sizeof(_members[0].position));
-    _members[0].initial = 'S';
-    
-    // Child 2
-    strncpy(_members[1].id, "child-002", sizeof(_members[1].id));
-    strncpy(_members[1].name, "Oliver", sizeof(_members[1].name));
-    strncpy(_members[1].position, "child", sizeof(_members[1].position));
-    _members[1].initial = 'O';
-    
-    // Child 3
-    strncpy(_members[2].id, "child-003", sizeof(_members[2].id));
-    strncpy(_members[2].name, "Emma", sizeof(_members[2].name));
-    strncpy(_members[2].position, "child", sizeof(_members[2].position));
-    _members[2].initial = 'E';
-    
-    Serial.printf("[SelectChildScreen] Loaded %d mock members\n", _memberCount);
-}
-
-bool SelectChildScreen::loadMembersFromApi() {
-    Serial.println("[SelectChildScreen] Loading members from API...");
-    
-    if (_apiClient == nullptr) {
-        Serial.println("[SelectChildScreen] No API client available");
-        return false;
-    }
-    
-    // Fetch family members (children only) from API
-    bool success = _apiClient->getFamilyMembers(_members, MAX_MEMBERS, _memberCount);
-    
-    if (!success || _memberCount == 0) {
-        Serial.println("[SelectChildScreen] Failed to load members from API");
-        _memberCount = 0;
-        return false;
-    }
-    
-    // Copy family ID from ApiClient to session so it gets persisted
-    if (_apiClient->hasFamilyId()) {
-        AppState& appState = AppState::getInstance();
-        UserSession& session = appState.getSession();
-        strncpy(session.familyId, _apiClient->getFamilyId(), sizeof(session.familyId) - 1);
-        session.familyId[sizeof(session.familyId) - 1] = '\0';
-        Serial.printf("[SelectChildScreen] Family ID copied to session: %s\n", session.familyId);
-    }
-    
-    Serial.printf("[SelectChildScreen] Loaded %d children from API\n", _memberCount);
-    return true;
+    App::instance().powerOff();
 }
 
 // ============================================================================
@@ -226,7 +179,7 @@ void SelectChildScreen::drawCurrentChild() {
         return;
     }
     
-    const FamilyMember& member = _members[_currentIndex];
+    const NetFamilyMember& member = _members[_currentIndex];
     
     // NOTE: Draw name and dots BEFORE avatar because drawPng() affects
     // subsequent drawing operations. This order ensures all elements render.
@@ -404,32 +357,12 @@ void SelectChildScreen::confirmSelection() {
     if (_currentIndex < 0 || _currentIndex >= _memberCount) {
         return;
     }
-    
-    const FamilyMember& member = _members[_currentIndex];
-    
-    // Update AppState with selected child
-    AppState& appState = AppState::getInstance();
-    UserSession& session = appState.getSession();
-    
-    strncpy(session.selectedChildId, member.id, sizeof(session.selectedChildId) - 1);
-    strncpy(session.selectedChildName, member.name, sizeof(session.selectedChildName) - 1);
-    session.selectedChildInitial = member.initial;
-    strncpy(session.selectedChildAvatarName, member.avatarName, sizeof(session.selectedChildAvatarName) - 1);
-    
-    // Ensure family ID is in session (copy from ApiClient if available)
-    if (_apiClient != nullptr && _apiClient->hasFamilyId() && session.familyId[0] == '\0') {
-        strncpy(session.familyId, _apiClient->getFamilyId(), sizeof(session.familyId) - 1);
-        session.familyId[sizeof(session.familyId) - 1] = '\0';
-        Serial.printf("[SelectChildScreen] Family ID copied to session: %s\n", session.familyId);
-    }
-    
-    // Save to persistence
-    appState.saveSessionToPersistence();
-    
-    Serial.printf("[SelectChildScreen] Confirmed selection: %s (%s)\n", 
-                  member.name, member.id);
-    
-    // Navigate to main screen
+
+    const NetFamilyMember& member = _members[_currentIndex];
+    Serial.printf("[SelectChildScreen] Confirmed selection: %s (%s)\n", member.name, member.id);
+
+    App::instance().selectChild(member, _familyId);
+
     if (_screenManager != nullptr) {
         _screenManager->navigateTo(ScreenType::MAIN);
     }

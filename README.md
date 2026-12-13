@@ -67,11 +67,25 @@ Before building, you need to set up your WiFi credentials:
 
 ### Step 8: Monitor Serial Output (Optional)
 1. Click **Monitor** in PlatformIO tasks (or `Ctrl+Alt+M`)
-2. You'll see the counter and button press messages
+2. You'll see log lines from each part of the app, for example `[Clock]`, `[Sync]`, `[Day]`
 
 ---
 
+## Testing
+
+The logic that does not depend on hardware (clock rules, day changes, the timer, the upload queue, the sleep policy) lives in `lib/screenie_core` and has unit tests that run on your computer:
+
+```bash
+pio test -e native
+```
+
+Everything involving WiFi, the clock chip, deep sleep, the display or the buttons needs a real device.
+
+The PlatformIO platform is pinned in `platformio.ini` (`espressif32@6.4.0`) so builds are reproducible.
+
 ## Understanding the Code
+
+See [docs/ARCHITECTURE_README.md](docs/ARCHITECTURE_README.md) for how the firmware is structured.
 
 ### The Library: M5Unified
 M5Unified is the modern, unified library for all M5Stack devices. Key benefits:

@@ -15,18 +15,13 @@
 
 #include <time.h>
 #include "../screen.h"
-#include "../timer.h"
-#include "../session_manager.h"
+#include "screen_timer.h"
 #include "../menu.h"
 #include "../ui.h"
 #include "../dialog.h"
-#include "../polling_manager.h"
 
 // Forward declarations
 class ScreenManager;
-class ApiClient;
-class PollingManager;
-class NetworkManager;
 
 /**
  * MainScreen - Primary screen time display
@@ -56,7 +51,7 @@ public:
      * @param sessionManager Reference to the session manager
      * @param ui Reference to the UI class (for existing drawing methods)
      */
-    MainScreen(M5GFX& display, SessionManager& sessionManager, UI& ui);
+    MainScreen(M5GFX& display, UI& ui);
     
     /**
      * Set the screen manager (for navigation callbacks)
@@ -64,18 +59,7 @@ public:
      */
     void setScreenManager(ScreenManager* manager);
     
-    /**
-     * Set the API client and polling manager
-     * @param api Pointer to ApiClient
-     * @param polling Pointer to PollingManager
-     */
-    void setApiClient(ApiClient* api, PollingManager* polling);
     
-    /**
-     * Set the network manager (for sync operations)
-     * @param network Pointer to NetworkManager
-     */
-    void setNetworkManager(NetworkManager* network);
     
     // ========================================================================
     // Screen Lifecycle
@@ -95,6 +79,7 @@ public:
     void onButtonB() override;
     void onButtonPower() override;
     void onButtonPowerHold() override;
+    void onAppEvent(AppEvent event, const NetResult* result) override;
     
     // ========================================================================
     // Screen Metadata
@@ -133,11 +118,6 @@ public:
      */
     bool isTimerRunning() const;
     
-    /**
-     * Get reference to the timer
-     * @return Reference to ScreenTimer
-     */
-    ScreenTimer& getTimer();
 
     /**
      * Request more screen time
@@ -145,11 +125,6 @@ public:
      */
     void requestMoreTime();
     
-    /**
-     * Check if currently polling for more time
-     * @return true if more-time polling is active
-     */
-    bool isPollingForMoreTime() const;
     
     /**
      * Show the "time is up" dialog
@@ -159,18 +134,13 @@ public:
 
 private:
     M5GFX& _display;
-    SessionManager& _sessionManager;
-    ScreenTimer& _timer;  // Convenience reference (from SessionManager)
+    ScreenTimer& _timer;  // Owned by App
     UI& _ui;  // Reference to existing UI for drawing methods
     ScreenManager* _screenManager;
-    ApiClient* _apiClient;
-    PollingManager* _pollingManager;
-    NetworkManager* _networkManager;
     
     // Owned menu - created in onEnter, destroyed in onExit
     DropdownMenu _menu;
     
-    bool _isPollingForMoreTime;  // Visual indicator in UI
     uint32_t _lastDisplayUpdateMs;
     
     // Menu setup and actions
@@ -192,30 +162,15 @@ private:
     
     // API integration
     
-    /**
-     * Fetch today's allowance from the API
-     * @return true if successfully fetched, false on error
-     */
-    bool fetchAllowanceFromApi();
     
-    /**
-     * Show a "Try Again" dialog when allowance fetch fails
-     * Called on first boot or new day when allowance is required.
-     */
-    void showAllowanceFetchFailedDialog();
     
-    /**
-     * Dialog callback for allowance fetch failure
-     */
-    static void onAllowanceFetchFailedDialogResult(DialogResult result, void* userData);
     
     // Drawing methods
     void drawFullScreen();
     void updateDynamicElements();
-    void drawWifiWarning();
+    void drawStatusBanner();
     
     // Timer expired handling
-    void onTimerExpired(uint32_t sessionDurationSeconds, time_t sessionStartTime);
     
     // Dialog callback (static to be usable as function pointer)
     static void onTimeUpDialogResult(DialogResult result, void* userData);
@@ -224,8 +179,6 @@ private:
     static void onMinimumSessionDialogResult(DialogResult result, void* userData);
     
     // More-time polling callback
-    static void onMoreTimePollResult(const PollingResult& result, void* userData);
-    void handleMoreTimeResult(const PollingResult& result);
 };
 
 #endif // MAIN_SCREEN_H

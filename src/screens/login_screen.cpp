@@ -2,7 +2,7 @@
  * login_screen.cpp - Login Screen implementation
  * 
  * Uses ApiClient for device-code login initiation and
- * PollingManager for checking login completion.
+ * Pairing runs in the background (SyncService); results arrive via onAppEvent().
  * 
  * @author Screen Time Tracker
  * @version 1.0
@@ -11,8 +11,8 @@
 #include <M5Unified.h>
 #include "screens/login_screen.h"
 #include "screen_manager.h"
-#include "api_client.h"
-#include "polling_manager.h"
+#include "app.h"
+#include "net_types.h"
 #include "app_state.h"
 #include "sound.h"
 #include "config.h"
@@ -21,9 +21,6 @@
 // Include QR code library
 #include "qrcode.h"
 
-// Forward declaration from main.cpp for sleep functionality
-extern bool tryGoToSleep(bool userInitiated);
-
 // ============================================================================
 // Constructor
 // ============================================================================
@@ -31,8 +28,6 @@ extern bool tryGoToSleep(bool userInitiated);
 LoginScreen::LoginScreen(M5GFX& display)
     : _display(display)
     , _screenManager(nullptr)
-    , _apiClient(nullptr)
-    , _pollingManager(nullptr)
     , _state(LoginState::INITIALIZING)
     , _qrSize(0)
     , _qrGenerated(false)
@@ -40,18 +35,12 @@ LoginScreen::LoginScreen(M5GFX& display)
     , _animationFrame(0)
 {
     _pairingCode[0] = '\0';
-    _deviceCode[0] = '\0';
     _errorMessage[0] = '\0';
     memset(_qrData, 0, sizeof(_qrData));
 }
 
 void LoginScreen::setScreenManager(ScreenManager* manager) {
     _screenManager = manager;
-}
-
-void LoginScreen::setApiClient(ApiClient* api, PollingManager* polling) {
-    _apiClient = api;
-    _pollingManager = polling;
 }
 
 // ============================================================================
@@ -67,7 +56,6 @@ void LoginScreen::onEnter() {
     // Reset state
     _state = LoginState::INITIALIZING;
     _pairingCode[0] = '\0';
-    _deviceCode[0] = '\0';
     _errorMessage[0] = '\0';
     _qrGenerated = false;
     _animationFrame = 0;
@@ -77,7 +65,7 @@ void LoginScreen::onEnter() {
     _display.fillScreen(COLOR_BACKGROUND);
     _display.display();
     
-    // Initiate login via API (or mock if API not available)
+    // Ask for a pairing code (runs in the background)
     initiateLogin();
     
     // Draw initial screen
@@ -93,14 +81,14 @@ void LoginScreen::onExit() {
     // Clean up menu
     destroyMenu();
     
-    // Stop polling if active
-    if (_pollingManager && _pollingManager->isPolling()) {
-        _pollingManager->stopPolling();
-    }
+    App::instance().sync().stopPairing();
 }
 
 void LoginScreen::onResume() {
     Serial.println("[LoginScreen] onResume");
+    // Pairing was stopped when this screen was left, so start again with a new code.
+    setupMenu();
+    initiateLogin();
     draw();
 }
 
@@ -121,8 +109,7 @@ void LoginScreen::update() {
         }
     }
     
-    // Note: Polling is handled by PollingManager.update() in main.cpp
-    // We don't need to check for poll completion here; the callback handles it
+    // Note: pairing is polled by SyncService. Results arrive via onAppEvent().
 }
 
 void LoginScreen::draw() {
@@ -174,6 +161,10 @@ void LoginScreen::onButtonA() {
         Serial.println("[LoginScreen] Button A - activating menu item");
         _menu.activateSelected();
         _menu.hide();
+        // Activation may have navigated to another screen.
+        if (_screenManager && _screenManager->getCurrentScreenType() != ScreenType::LOGIN) {
+            return;
+        }
         draw();
         return;
     }
@@ -184,17 +175,9 @@ void LoginScreen::onButtonA() {
         playButtonBeep();
         initiateLogin();
         draw();
-    } else if (_state == LoginState::DISPLAYING_CODE) {
-        // For testing: skip wait and simulate immediate success
-        Serial.println("[LoginScreen] Button A - skipping to success (test mode)");
-        playButtonBeep();
-        
-        // Stop polling and trigger success manually
-        if (_pollingManager) {
-            _pollingManager->stopPolling();
-        }
-        setLoginSuccess();
     }
+    // While the code is displayed, Button A does nothing: pairing completes
+    // by itself once the code has been entered on a phone.
 }
 
 void LoginScreen::onButtonB() {
@@ -228,7 +211,7 @@ void LoginScreen::onButtonPower() {
 
 void LoginScreen::onButtonPowerHold() {
     Serial.println("[LoginScreen] Power hold - powering off");
-    M5.Power.powerOff();
+    App::instance().powerOff();
 }
 
 // ============================================================================
@@ -236,59 +219,27 @@ void LoginScreen::onButtonPowerHold() {
 // ============================================================================
 
 void LoginScreen::initiateLogin() {
-    Serial.println("[LoginScreen] Initiating login...");
+    Serial.println("[LoginScreen] Requesting a pairing code...");
     _state = LoginState::INITIALIZING;
-    
-    // Use ApiClient if available
-    if (_apiClient != nullptr) {
-        DeviceCodeResponse response = _apiClient->initiateLogin();
-        
-        if (response.success) {
-            // Store codes
-            strncpy(_pairingCode, response.userCode, sizeof(_pairingCode) - 1);
-            _pairingCode[sizeof(_pairingCode) - 1] = '\0';
-            strncpy(_deviceCode, response.deviceCode, sizeof(_deviceCode) - 1);
-            _deviceCode[sizeof(_deviceCode) - 1] = '\0';
-            
-            // Generate QR code
-            if (generateQRCode(response.qrCodeUrl)) {
-                _state = LoginState::DISPLAYING_CODE;
-                
-                // Start polling for login completion
-                if (_pollingManager != nullptr) {
-                    _pollingManager->startLoginPolling(
-                        _deviceCode,
-                        LoginScreen::onLoginPollResult,
-                        this  // Pass this pointer for callback
-                    );
-                }
-                
-                Serial.printf("[LoginScreen] Login initiated, code: %s\n", _pairingCode);
-            } else {
-                setError("QR code generation failed");
-            }
-        } else {
-            setError(response.errorMessage);
-        }
-    } else {
-        // Fallback to mock login if no API client
-        Serial.println("[LoginScreen] No ApiClient, using mock login");
-        simulateMockLogin();
-    }
+    _errorMessage[0] = '\0';
+    _qrGenerated = false;
+
+    // Runs in the background. The code arrives as AppEvent::PAIR_CODE.
+    App::instance().sync().startPairing();
 }
 
-void LoginScreen::setPairingCode(const char* pairingCode) {
+void LoginScreen::showPairingCode(const char* pairingCode) {
     strncpy(_pairingCode, pairingCode, sizeof(_pairingCode) - 1);
     _pairingCode[sizeof(_pairingCode) - 1] = '\0';
-    
-    // Generate QR code for the pairing URL
+
     char url[128];
     snprintf(url, sizeof(url), "%s%s", API_PAIRING_BASE_URL, _pairingCode);
-    
+
     if (generateQRCode(url)) {
         _state = LoginState::DISPLAYING_CODE;
-        Serial.printf("[LoginScreen] Pairing code set: %s\n", _pairingCode);
+        Serial.printf("[LoginScreen] Pairing code: %s\n", _pairingCode);
     } else {
+        App::instance().sync().stopPairing();
         setError("QR code generation failed");
     }
 }
@@ -297,107 +248,53 @@ void LoginScreen::setError(const char* errorMessage) {
     strncpy(_errorMessage, errorMessage, sizeof(_errorMessage) - 1);
     _errorMessage[sizeof(_errorMessage) - 1] = '\0';
     _state = LoginState::ERROR;
-    
-    // Stop polling if active
-    if (_pollingManager && _pollingManager->isPolling()) {
-        _pollingManager->stopPolling();
-    }
-    
     Serial.printf("[LoginScreen] Error: %s\n", errorMessage);
 }
 
-void LoginScreen::setLoginSuccess() {
-    _state = LoginState::SUCCESS;
-    
-    // Note: API key and username should already be set by the polling callback
-    // If called directly for testing, set mock values
-    AppState& appState = AppState::getInstance();
-    if (!appState.isLoggedIn()) {
-        UserSession& session = appState.getSession();
-        session.isLoggedIn = true;
-        strncpy(session.apiKey, "mock-api-key-login", sizeof(session.apiKey) - 1);
-        strncpy(session.username, "Parent", sizeof(session.username) - 1);
-        
-        // Update ApiClient with the new key
-        if (_apiClient) {
-            _apiClient->setApiKey(session.apiKey);
-        }
-    }
-    
-    // Save to persistence
-    appState.saveSessionToPersistence();
-    
-    // Brief delay to show success, then transition
-    draw();
-    M5.delay(500);
-    playButtonBeep();
-    
-    transitionToSelectChild();
-}
-
-void LoginScreen::simulateMockLogin() {
-    // Generate a mock pairing code
-    snprintf(_pairingCode, sizeof(_pairingCode), "%06lu", 
-             (unsigned long)(micros() % 1000000));
-    snprintf(_deviceCode, sizeof(_deviceCode), "mock-device-%lu",
-             (unsigned long)(millis() % 100000));
-    
-    // Generate QR code
-    char url[128];
-    snprintf(url, sizeof(url), "%s%s", API_PAIRING_BASE_URL, _pairingCode);
-    
-    if (generateQRCode(url)) {
-        _state = LoginState::DISPLAYING_CODE;
-        
-        // If we have a polling manager and API client, use them
-        // The ApiClient is in mock mode by default so it will simulate login
-        if (_pollingManager != nullptr && _apiClient != nullptr) {
-            _pollingManager->startLoginPolling(
-                _deviceCode,
-                LoginScreen::onLoginPollResult,
-                this
-            );
-        }
-        
-        Serial.printf("[LoginScreen] Mock login started, code: %s\n", _pairingCode);
-    } else {
-        setError("Failed to generate QR code");
-    }
-}
-
 // ============================================================================
-// Polling Callback
+// Background Events
 // ============================================================================
 
-void LoginScreen::onLoginPollResult(const PollingResult& result, void* userData) {
-    LoginScreen* self = static_cast<LoginScreen*>(userData);
-    if (self != nullptr) {
-        self->handleLoginResult(result);
-    }
-}
+void LoginScreen::onAppEvent(AppEvent event, const NetResult* result) {
+    switch (event) {
+        case AppEvent::PAIR_CODE:
+            if (result != nullptr) {
+                showPairingCode(result->id);
+            }
+            break;
 
-void LoginScreen::handleLoginResult(const PollingResult& result) {
-    Serial.printf("[LoginScreen] Poll result: success=%d, timedOut=%d, msg=%s\n",
-                  result.success, result.timedOut, result.message);
-    
-    if (result.success) {
-        // Login successful - store credentials
-        AppState& appState = AppState::getInstance();
-        UserSession& session = appState.getSession();
-        session.isLoggedIn = true;
-        strncpy(session.apiKey, result.apiKey, sizeof(session.apiKey) - 1);
-        strncpy(session.username, result.username, sizeof(session.username) - 1);
-        
-        // Update ApiClient with the new key
-        if (_apiClient) {
-            _apiClient->setApiKey(result.apiKey);
-        }
-        
-        setLoginSuccess();
-    } else {
-        // Login failed - show the error message from the result
-        // This handles both timeout (code expired) and other errors
-        setError(result.message[0] != '\0' ? result.message : "Login failed");
+        case AppEvent::PAIR_FAILED:
+            if (result != nullptr && result->error == NetError::WIFI_NOT_CONFIGURED) {
+                setError("WiFi not configured");
+            } else if (result != nullptr && result->error == NetError::NO_WIFI) {
+                setError("Could not connect to WiFi");
+            } else {
+                setError("Could not reach the server");
+            }
+            break;
+
+        case AppEvent::PAIR_EXPIRED:
+            setError("Pairing code expired. Please try again.");
+            break;
+
+        case AppEvent::PAIR_SUCCESS:
+            if (result == nullptr) {
+                return;
+            }
+            App::instance().completePairing(result->apiKey, result->username);
+            _state = LoginState::SUCCESS;
+            draw();
+            M5.delay(500);
+            playButtonBeep();
+            transitionToSelectChild();
+            return;
+
+        default:
+            return;
+    }
+
+    if (!_menu.isVisible()) {
+        draw();
     }
 }
 
@@ -724,8 +621,7 @@ void LoginScreen::onMenuParent(int itemIndex, void* userData) {
 void LoginScreen::doSleepNow() {
     Serial.println("[LoginScreen] Sleep Now activated");
     
-    // Try to go to sleep - user initiated
-    tryGoToSleep(true);
+    App::instance().requestSleep(true);
 }
 
 void LoginScreen::doSettings() {

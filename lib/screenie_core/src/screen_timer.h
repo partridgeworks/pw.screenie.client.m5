@@ -1,5 +1,5 @@
 /**
- * timer.h - Screen Timer management for Screen Time Tracker
+ * screen_timer.h - Screen Timer management for Screen Time Tracker
  * 
  * Handles screen time tracking using a consumed-time model:
  * - Tracks total consumed time today (previous sessions + current)
@@ -18,7 +18,6 @@
 
 #include <stdint.h>
 #include <time.h>
-#include "config.h"
 
 /**
  * TimerState - Possible states of the screen timer

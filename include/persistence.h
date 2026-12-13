@@ -22,7 +22,8 @@
 
 // Forward declarations
 struct UserSession;
-struct ScreenTimeData;
+struct DayRecord;
+struct Outbox;
 
 // ============================================================================
 // NVS Namespace and Keys
@@ -40,15 +41,10 @@ constexpr const char* KEY_CHILD_ID          = "childId";
 constexpr const char* KEY_CHILD_NAME        = "childName";
 constexpr const char* KEY_CHILD_INITIAL     = "childInitial";
 constexpr const char* KEY_CHILD_AVATAR      = "childAvatar";   // Avatar filename with extension (e.g., "1F3B1_color.png")
-constexpr const char* KEY_LAST_WEEKDAY      = "lastWeekday";
-constexpr const char* KEY_DAILY_ALLOWANCE   = "dailyAllow";
-constexpr const char* KEY_LAST_SYNC_TIME    = "lastSync";
-constexpr const char* KEY_LAST_NTP_SYNC     = "lastNtpSync";  // Last NTP time sync timestamp
 constexpr const char* KEY_DATA_VERSION      = "dataVersion";
-constexpr const char* KEY_CONSUMED_TODAY    = "consumedToday"; // Consumed screen time today (seconds)
-constexpr const char* KEY_CONSUMED_WEEKDAY  = "consumedDay";   // Weekday when consumed time was saved
+constexpr const char* KEY_DAY_RECORD        = "dayRecord";     // Single record of today (see day_state.h)
+constexpr const char* KEY_OUTBOX            = "outbox";        // Sessions awaiting upload (see outbox.h)
 constexpr const char* KEY_BRIGHTNESS_LEVEL  = "brightness";    // Brightness level (1-4)
-constexpr const char* KEY_UNLIMITED_ALLOW   = "unlimitedAllow"; // true = no time restriction (null from API)
 
 // Data version for migration support
 constexpr uint8_t PERSISTENCE_DATA_VERSION = 2;  // Bumped for consumed time model
@@ -137,105 +133,31 @@ public:
     bool hasStoredSession();
     
     // ========================================================================
-    // Weekday Persistence (R8.2)
+    // Day Record and Session Outbox
     // ========================================================================
     
-    /**
-     * Save last active weekday for day-change detection
-     * @param weekday 0-6 (Sunday-Saturday)
-     * @return true if save successful
-     */
-    bool saveLastActiveWeekday(uint8_t weekday);
+    /** Save the single record that describes today (see day_state.h). */
+    bool saveDayRecord(const DayRecord& record);
     
-    /**
-     * Load last active weekday
-     * @return 0-6 if valid, 0xFF if not set or error
-     */
-    uint8_t loadLastActiveWeekday();
+    /** @return false if nothing usable is stored */
+    bool loadDayRecord(DayRecord& record);
+    
+    /** Save the sessions waiting to be uploaded (see outbox.h). */
+    bool saveOutbox(const Outbox& outbox);
+    
+    /** @return false if nothing usable is stored */
+    bool loadOutbox(Outbox& outbox);
     
     // ========================================================================
-    // Screen Time Cache (R8.3)
+    // Clock Sync Time
     // ========================================================================
     
-    /**
-     * Save screen time allowance for offline display
-     * @param dailyAllowanceSeconds Today's allowance in seconds
-     * @return true if save successful
-     */
-    bool saveDailyAllowance(uint32_t dailyAllowanceSeconds);
-    
-    /**
-     * Load cached daily allowance
-     * @return Cached allowance in seconds, or 0 if not set
-     */
-    uint32_t loadDailyAllowance();
-    
-    /**
-     * Save unlimited allowance flag
-     * @param hasUnlimitedAllowance true if no time restriction (null from API)
-     * @return true if save successful
-     */
-    bool saveUnlimitedAllowance(bool hasUnlimitedAllowance);
-    
-    /**
-     * Load unlimited allowance flag
-     * @return true if unlimited, false if limited or not set
-     */
-    bool loadUnlimitedAllowance();
-    
-    /**
-     * Save last sync timestamp
-     * @param timestamp Unix timestamp of last successful sync
-     * @return true if save successful
-     */
-    bool saveLastSyncTime(int64_t timestamp);
-    
-    /**
-     * Get last sync timestamp
-     * @return Unix timestamp, or 0 if never synced
-     */
-    int64_t getLastSyncTime();
-    
-    /**
-     * Save last NTP sync timestamp (Phase 6.7)
-     * Used to control NTP sync frequency.
-     * @param timestamp Unix timestamp of last NTP sync
-     * @return true if save successful
-     */
+    /** Save the UTC epoch of the last successful network time sync. */
     bool saveLastNtpSyncTime(int64_t timestamp);
     
-    /**
-     * Get last NTP sync timestamp (Phase 6.7)
-     * @return Unix timestamp, or 0 if never synced
-     */
+    /** @return UTC epoch of the last network time sync, or 0 if never synced */
     int64_t getLastNtpSyncTime();
-    
-    // ========================================================================
-    // Consumed Time Persistence
-    // ========================================================================
-    
-    /**
-     * Save consumed screen time for today
-     * Also saves the weekday to detect day changes on load.
-     * @param consumedSeconds Time consumed today in seconds
-     * @param weekday Current weekday (0-6, Sunday-Saturday)
-     * @return true if save successful
-     */
-    bool saveConsumedToday(uint32_t consumedSeconds, uint8_t weekday);
-    
-    /**
-     * Load consumed screen time
-     * Returns 0 if the saved weekday doesn't match current weekday (new day).
-     * @param currentWeekday Current weekday to compare against
-     * @return Consumed seconds if same day, 0 if new day or not set
-     */
-    uint32_t loadConsumedToday(uint8_t currentWeekday);
-    
-    /**
-     * Clear consumed time (for day reset)
-     * @return true if clear successful
-     */
-    bool clearConsumedToday();
+
     
     // ========================================================================
     // Brightness Persistence
@@ -304,6 +226,8 @@ private:
      * Migrate data from older versions if needed
      */
     void migrateDataIfNeeded();
+    bool saveBlob(const char* key, const void* data, size_t size);
+    bool loadBlob(const char* key, void* data, size_t size);
     
     Preferences _prefs;
     bool _initialized;

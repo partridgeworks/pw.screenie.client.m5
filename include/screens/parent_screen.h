@@ -18,8 +18,6 @@
 
 // Forward declarations
 class ScreenManager;
-class ScreenTimer;
-class NetworkManager;
 
 /**
  * ParentScreen - Parent/admin access screen
@@ -52,7 +50,7 @@ public:
      * @param ui Reference to UI for drawing
      * @param timer Reference to ScreenTimer for reset functionality
      */
-    ParentScreen(M5GFX& display, UI& ui, ScreenTimer& timer);
+    ParentScreen(M5GFX& display, UI& ui);
     
     /**
      * Set the screen manager (for navigation callbacks)
@@ -60,11 +58,6 @@ public:
      */
     void setScreenManager(ScreenManager* manager);
     
-    /**
-     * Set the network manager (for NTP sync on logout)
-     * @param network Pointer to network manager
-     */
-    void setNetworkManager(NetworkManager* network);
     
     // ========================================================================
     // Screen Lifecycle
@@ -98,9 +91,7 @@ public:
 private:
     M5GFX& _display;
     UI& _ui;
-    ScreenTimer& _timer;
     ScreenManager* _screenManager;
-    NetworkManager* _networkManager;
     DropdownMenu _menu;
     
     // Unlock state

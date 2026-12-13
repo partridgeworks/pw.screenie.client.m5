@@ -4,7 +4,7 @@
  * Displays a QR code and numeric pairing code for device-code authentication.
  * User scans QR code or enters numeric code on another device to authenticate.
  * 
- * Uses ApiClient for initiating login and PollingManager for checking completion.
+ * Pairing runs in the background (SyncService); results arrive via onAppEvent().
  * 
  * @author Screen Time Tracker
  * @version 1.0
@@ -15,13 +15,10 @@
 
 #include "../screen.h"
 #include "../menu.h"
-#include "../polling_manager.h"
 #include <M5GFX.h>
 
 // Forward declarations
 class ScreenManager;
-class ApiClient;
-class PollingManager;
 
 /**
  * LoginState - Current state of the login process
@@ -61,13 +58,6 @@ public:
      */
     void setScreenManager(ScreenManager* manager);
     
-    /**
-     * Set the API client and polling manager
-     * Must be called before using the screen for real API operations.
-     * @param api Pointer to ApiClient
-     * @param polling Pointer to PollingManager
-     */
-    void setApiClient(ApiClient* api, PollingManager* polling);
     
     // ========================================================================
     // Screen Lifecycle
@@ -87,6 +77,7 @@ public:
     void onButtonB() override;
     void onButtonPower() override;
     void onButtonPowerHold() override;
+    void onAppEvent(AppEvent event, const NetResult* result) override;
     
     // ========================================================================
     // Screen Metadata
@@ -102,12 +93,6 @@ public:
     // Login State Management
     // ========================================================================
     
-    /**
-     * Set the pairing code (received from API)
-     * This triggers QR code generation and display
-     * @param pairingCode The code to embed in the QR URL
-     */
-    void setPairingCode(const char* pairingCode);
     
     /**
      * Set error state with message
@@ -115,11 +100,6 @@ public:
      */
     void setError(const char* errorMessage);
     
-    /**
-     * Mark login as successful
-     * Triggers transition to next screen
-     */
-    void setLoginSuccess();
     
     /**
      * Initiate login using ApiClient
@@ -127,17 +107,10 @@ public:
      */
     void initiateLogin();
     
-    /**
-     * Simulate a mock login (for testing without API)
-     * Sets a test pairing code and starts displaying
-     */
-    void simulateMockLogin();
 
 private:
     M5GFX& _display;
     ScreenManager* _screenManager;
-    ApiClient* _apiClient;
-    PollingManager* _pollingManager;
     
     // Owned menu (just Sleep option)
     DropdownMenu _menu;
@@ -145,7 +118,6 @@ private:
     // Login state
     LoginState _state;
     char _pairingCode[16];        // Numeric code (e.g., "482915")
-    char _deviceCode[32];         // Device code for polling
     char _errorMessage[64];
     
     // QR code data
@@ -173,11 +145,9 @@ private:
     bool generateQRCode(const char* url);
     bool getQRModule(int x, int y) const;
     
-    // Polling callback (static to work with PollingManager)
-    static void onLoginPollResult(const PollingResult& result, void* userData);
-    void handleLoginResult(const PollingResult& result);
     
     // State transitions
+    void showPairingCode(const char* pairingCode);
     void transitionToSelectChild();
     
     // Menu setup
