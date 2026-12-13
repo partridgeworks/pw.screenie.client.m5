@@ -238,7 +238,7 @@ constexpr char DEFAULT_USER_INITIAL = 'S';
 // ============================================================================
 
 constexpr const char* APP_NAME = "Screenie";
-constexpr const char* APP_VERSION = "1.0.3";
+constexpr const char* APP_VERSION = "1.1.0";
 
 // ============================================================================
 // ANIMATION TIMING
